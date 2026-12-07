@@ -27,7 +27,7 @@
 # ollama, google-genai, beautifulsoup4, boto3, hvac, dopplersdk.
 hypeman-social[all,aws,vault,doppler]>=0.3.4,<0.4
 
-twitchAPI==4.5.0
+twitchAPI==4.6.0
 python-dotenv==1.2.4
 google-api-python-client==2.202.0
 # CVE-2025-4565 fix: Requires protobuf >= 4.25.8 (v4), >= 5.29.5 (v5), or >= 6.31.1 (v6)
