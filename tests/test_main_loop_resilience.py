@@ -283,6 +283,41 @@ class TestGracefulShutdown:
 
         assert result["handlers"] == {}
 
+    def test_signal_handler_does_not_log_and_sets_stop_event(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        stop_event = threading.Event()
+        received: list[str] = []
+
+        def _forbid_log(*_args, **_kwargs):
+            raise AssertionError("signal handler must not call logger")
+
+        monkeypatch.setattr(module.logger, "info", _forbid_log)
+        monkeypatch.setattr(module.logger, "warning", _forbid_log)
+        monkeypatch.setattr(module.logger, "error", _forbid_log)
+        monkeypatch.setattr(module.logger, "debug", _forbid_log)
+
+        handler = module._make_signal_handler(stop_event, received)
+        handler(signal.SIGTERM, None)
+
+        assert stop_event.is_set() is True
+        assert received == ["SIGTERM"]
+
+    def test_restore_signal_handlers_skips_none_and_handles_errors(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        calls: list[tuple[int, object]] = []
+
+        def _fake_signal(sig, handler):
+            calls.append((sig, handler))
+            raise TypeError("non-python handler")
+
+        monkeypatch.setattr(module.signal, "signal", _fake_signal)
+
+        # Should skip None and absorb TypeError without raising in finally.
+        module._restore_signal_handlers(
+            {signal.SIGTERM: None, signal.SIGINT: signal.SIG_DFL}
+        )
+        assert calls == [(signal.SIGINT, signal.SIG_DFL)]
+
     def test_sigterm_during_post_completes_current_post_and_skips_next(
         self, monkeypatch
     ):
@@ -558,3 +593,81 @@ class TestLoopBackoffAndUnhealthyExit:
         assert exc.value.code == 0
         assert stop_event.waits == [60]
         assert created_health[0].is_healthy() is True
+
+    def test_all_platforms_failing_engages_backoff_and_exits_unhealthy(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "3")
+        monkeypatch.setenv("SETTINGS_MAX_BACKOFF", "3600")
+
+        secret_leak = "platform_outage_secret_DO_NOT_LOG_11111"
+
+        def _always_boom(_username):
+            raise RuntimeError(f"upstream down {secret_leak}")
+
+        twitch = _FakeStreamingPlatform("Twitch", enabled=True, is_live_fn=_always_boom)
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            usernames={"Twitch": ["alice"]},
+        )
+        stop_event = _RecordingStopEvent()
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 1
+        assert stop_event.waits == [60, 120]
+        assert secret_leak not in caplog.text
+
+        health = created_health[0]
+        assert health.is_healthy() is False
+        snap = health.snapshot()
+        assert snap["components"]["loop"]["healthy"] is False
+        assert snap["events"]["last_error"]["detail"] == "_AllPlatformChecksFailedError"
+        assert secret_leak not in str(snap)
+
+    def test_total_outage_recovers_when_one_platform_succeeds(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "3")
+        monkeypatch.setenv("SETTINGS_MAX_BACKOFF", "3600")
+
+        # Cycle 1: both fail (backoff 60)
+        # Cycle 2: both fail (backoff 120)
+        # Cycle 3: Twitch still fails, YouTube succeeds (resets errors, normal sleep 60)
+        # Cycle 4: both fail (backoff 60 again, proving reset!)
+        # Cycle 5: both fail (backoff 120)
+        # Cycle 6: both fail (threshold 3 -> unhealthy + exit 1)
+        youtube_outcomes = iter([False, False, True, False, False, False])
+
+        def _twitch_boom(_username):
+            raise RuntimeError("twitch down")
+
+        def _youtube_flaky(_username):
+            if not next(youtube_outcomes):
+                raise RuntimeError("youtube down")
+            return False, None
+
+        twitch = _FakeStreamingPlatform("Twitch", enabled=True, is_live_fn=_twitch_boom)
+        youtube = _FakeStreamingPlatform(
+            "YouTube", enabled=True, is_live_fn=_youtube_flaky
+        )
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            youtube=youtube,
+            usernames={"Twitch": ["alice"], "YouTube": ["bob"]},
+        )
+        stop_event = _RecordingStopEvent()
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 1
+        assert stop_event.waits == [60, 120, 60, 60, 120]
+        assert created_health[0].is_healthy() is False

@@ -62,6 +62,10 @@ DEFAULT_MAX_CONSECUTIVE_ERRORS = 5
 DEFAULT_MAX_BACKOFF_SECONDS = 3600
 
 
+class _AllPlatformChecksFailedError(RuntimeError):
+    """Raised when every monitored stream check in a poll cycle fails."""
+
+
 def calculate_backoff_seconds(
     consecutive_errors: int,
     base_sleep: int,
@@ -78,21 +82,32 @@ def calculate_backoff_seconds(
     return min(bounded_base * (2 ** exponent), bounded_max)
 
 
-def _make_signal_handler(stop_event: threading.Event):
-    """Create a signal handler that triggers graceful shutdown via stop_event."""
+def _make_signal_handler(
+    stop_event: threading.Event,
+    received_signals: list[str] | None = None,
+):
+    """Create a signal handler that triggers graceful shutdown via stop_event.
+
+    Avoids calling logger.* inside the signal handler to prevent reentrant
+    stderr RuntimeErrors; callers log recorded signals after waking.
+    """
 
     def _handle_shutdown(signum: int, _frame: object = None) -> None:
-        try:
-            sig_name = signal.Signals(signum).name
-        except ValueError:
-            sig_name = str(signum)
-        logger.info("Received %s, initiating graceful shutdown...", sig_name)
         stop_event.set()
+        if received_signals is not None:
+            try:
+                sig_name = signal.Signals(signum).name
+            except ValueError:
+                sig_name = str(signum)
+            received_signals.append(sig_name)
 
     return _handle_shutdown
 
 
-def register_signal_handlers(stop_event: threading.Event) -> dict[int, object]:
+def register_signal_handlers(
+    stop_event: threading.Event,
+    received_signals: list[str] | None = None,
+) -> dict[int, object]:
     """Register SIGTERM and SIGINT handlers when running on the main thread.
 
     Returns a mapping of signals to their prior handlers so callers can
@@ -102,7 +117,7 @@ def register_signal_handlers(stop_event: threading.Event) -> dict[int, object]:
         logger.debug("Skipping signal handler registration outside main thread")
         return {}
 
-    handler = _make_signal_handler(stop_event)
+    handler = _make_signal_handler(stop_event, received_signals)
     previous: dict[int, object] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -117,9 +132,11 @@ def _restore_signal_handlers(previous_handlers: dict[int, object]) -> None:
     if not previous_handlers or threading.current_thread() is not threading.main_thread():
         return
     for sig, prev in previous_handlers.items():
+        if prev is None:
+            continue
         try:
             signal.signal(sig, prev)
-        except ValueError:
+        except (ValueError, TypeError, OSError):
             logger.debug("Could not restore handler for signal %s", sig)
 
 
@@ -337,8 +354,9 @@ def main(stop_event: threading.Event | None = None):
         platforms_that_went_live = set()
         last_live_post_ids = {}  # For combined/thread modes: social_platform -> last_post_id
         consecutive_loop_errors = 0
+        received_signals: list[str] = []
 
-        previous_handlers = register_signal_handlers(stop_event)
+        previous_handlers = register_signal_handlers(stop_event, received_signals)
 
         logger.info("="*60)
         logger.info(f"📺 Monitoring: {', '.join([f'{s.platform_name}/{s.username}' for s in stream_statuses.values()])}")
@@ -357,6 +375,8 @@ def main(stop_event: threading.Event | None = None):
                 platforms_went_offline = []
 
                 # Check all streaming platforms (iterate over each stream status)
+                checked_streams = 0
+                failed_streams = 0
                 for status_key, status in stream_statuses.items():
                     if stop_event.is_set():
                         break
@@ -365,6 +385,7 @@ def main(stop_event: threading.Event | None = None):
                     if not platform:
                         continue
 
+                    checked_streams += 1
                     try:
                         # Check if stream is live (returns is_live bool and stream_data dict)
                         is_live, stream_data = platform.is_live(status.username)
@@ -390,6 +411,7 @@ def main(stop_event: threading.Event | None = None):
                             else:
                                 logger.debug(f"  {status.platform_name}/{status.username}: Still offline ({status.consecutive_offline_checks} checks)")
                     except Exception as exc:  # noqa: BLE001  # isolate per-platform check failures
+                        failed_streams += 1
                         logger.error(
                             "✗ Error checking %s/%s: %s",
                             status.platform_name,
@@ -403,6 +425,15 @@ def main(stop_event: threading.Event | None = None):
                                 'error': type(exc).__name__,
                             },
                         )
+
+                if (
+                    not stop_event.is_set()
+                    and checked_streams > 0
+                    and failed_streams == checked_streams
+                ):
+                    raise _AllPlatformChecksFailedError(
+                        f"all {checked_streams} stream check(s) failed in poll cycle"
+                    )
 
                 # ================================================================
                 # HANDLE PLATFORMS THAT WENT LIVE
@@ -710,6 +741,11 @@ def main(stop_event: threading.Event | None = None):
                 logger.info("Retrying in %d second(s)...", backoff_seconds)
                 stop_event.wait(timeout=backoff_seconds)
 
+        if received_signals:
+            logger.info(
+                "Received %s, initiating graceful shutdown...",
+                ", ".join(received_signals),
+            )
         logger.info("👋 Stream Daemon stopped cleanly")
         sys.exit(0)
     finally:
