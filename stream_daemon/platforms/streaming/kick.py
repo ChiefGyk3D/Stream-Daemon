@@ -41,6 +41,7 @@ class KickPlatform(StreamingPlatform):
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.error_cooldown_time = None  # Track when error cooldown started
+        self.last_check_failed = False
 
     def _request_oauth_token(self, client_id: str, client_secret: str) -> str | None:
         """Request a fresh OAuth access token from Kick using client credentials."""
@@ -187,6 +188,7 @@ class KickPlatform(StreamingPlatform):
             tuple: (is_live, stream_data) or (False, None) on error
         """
         if not self.enabled:
+            self.last_check_failed = False
             return False, None
         
         # Check if we're in error cooldown period (10 minutes after hitting max errors)
@@ -198,6 +200,7 @@ class KickPlatform(StreamingPlatform):
                     # Still in cooldown period
                     remaining_min = 10 - (time_since_error.seconds // 60)
                     logger.debug(f"Kick in error cooldown (cooldown: {remaining_min} min remaining)")
+                    self.last_check_failed = True
                     return False, None
                 else:
                     # Cooldown expired, reset and try again
@@ -209,16 +212,20 @@ class KickPlatform(StreamingPlatform):
                 from datetime import datetime
                 self.error_cooldown_time = datetime.now(UTC)
                 logger.warning(f"⚠ Kick disabled temporarily due to {self.consecutive_errors} consecutive errors (10 minute cooldown)")
+                self.last_check_failed = True
                 return False, None
         
+        self.last_check_failed = False
         try:
-            if self.use_auth and self.access_token:
+            if self.use_auth:
+                if not self.access_token:
+                    return self._record_authenticated_error("missing OAuth access token")
                 # Use official authenticated API
                 return self._check_authenticated(username)
-            else:
-                # Fall back to public scraping API
-                return self._check_public(username)
+            # Fall back to public scraping API when explicitly unauthenticated
+            return self._check_public(username)
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+            self.last_check_failed = True
             self.consecutive_errors += 1
             error_str = str(e)
             error_type = type(e).__name__
@@ -251,6 +258,7 @@ class KickPlatform(StreamingPlatform):
     
     def _record_authenticated_error(self, reason: str) -> tuple[bool, dict | None]:
         """Increment error counter and log cooldown transition for authenticated Kick checks."""
+        self.last_check_failed = True
         self.consecutive_errors += 1
         logger.warning(
             "⚠ Authenticated Kick check failed (%s) (consecutive errors: %d/%d)",
@@ -301,6 +309,7 @@ class KickPlatform(StreamingPlatform):
             if not channels:
                 # Channel not found or offline (successful API response)
                 self.consecutive_errors = 0
+                self.last_check_failed = False
                 return False, None
 
             channel = channels[0]
@@ -311,6 +320,7 @@ class KickPlatform(StreamingPlatform):
 
             if not is_live:
                 self.consecutive_errors = 0
+                self.last_check_failed = False
                 return False, None
 
             # Extract stream information
@@ -330,6 +340,7 @@ class KickPlatform(StreamingPlatform):
 
             # Reset error counter on success
             self.consecutive_errors = 0
+            self.last_check_failed = False
             return True, stream_data
 
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type is logged
@@ -348,6 +359,7 @@ class KickPlatform(StreamingPlatform):
         response = requests.get(url, headers=headers, timeout=10)
         
         if response.status_code != 200:
+            self.last_check_failed = True
             self.consecutive_errors += 1
             logger.warning(
                 f"⚠ Kick public API returned HTTP {response.status_code} for {username} "
@@ -380,8 +392,10 @@ class KickPlatform(StreamingPlatform):
                 }
                 # Reset error counter on success
                 self.consecutive_errors = 0
+                self.last_check_failed = False
                 return True, stream_data
         
         # Reset error counter on actual HTTP 200 offline response
         self.consecutive_errors = 0
+        self.last_check_failed = False
         return False, None

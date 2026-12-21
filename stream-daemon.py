@@ -107,6 +107,20 @@ def _is_social_platform_expected(platform) -> bool:
     return get_bool_config(platform.name, 'enable_posting', default=False)
 
 
+def _poll_stream_status(platform, status: StreamStatus) -> bool:
+    """Poll one stream and update status unless the platform reported a check error."""
+    is_live, stream_data = platform.is_live(status.username)
+    if getattr(platform, 'last_check_failed', False):
+        logger.warning(
+            "⚠ Skipping status update for %s/%s due to check error; preserving state (%s)",
+            status.platform_name,
+            status.username,
+            status.state.value,
+        )
+        return False
+    return status.update(is_live, stream_data)
+
+
 # ===========================================
 # MAIN APPLICATION
 # ===========================================
@@ -329,11 +343,8 @@ def main():
                 if not platform:
                     continue
                 
-                # Check if stream is live (returns is_live bool and stream_data dict)
-                is_live, stream_data = platform.is_live(status.username)
-                
-                # Update status and check if state changed
-                state_changed = status.update(is_live, stream_data)
+                # Poll stream and update status (skip update when check failed)
+                state_changed = _poll_stream_status(platform, status)
                 
                 if state_changed:
                     if status.state == StreamState.LIVE:

@@ -21,6 +21,7 @@ from hypeman_social.config.secrets import reset_secret_cache
 
 from stream_daemon.config import preflight
 from stream_daemon.config.preflight import Finding, Reason
+from stream_daemon.models import StreamState, StreamStatus
 from stream_daemon.platforms.streaming.kick import KickPlatform
 from stream_daemon.platforms.streaming.twitch import TwitchPlatform
 from stream_daemon.platforms.streaming.youtube import YouTubePlatform
@@ -882,3 +883,86 @@ class TestKickAuthenticationAndRefresh:
         assert platform.consecutive_errors == 1
         assert secret_marker not in caplog.text
         assert "ConnectionError" in caplog.text
+
+    def test_live_kick_stream_survives_consecutive_api_errors_without_false_offline(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        platform = KickPlatform()
+        platform.enabled = True
+        platform.use_auth = True
+        platform.access_token = "valid-token"
+
+        status = StreamStatus(
+            platform_name="Kick",
+            username="streamer",
+            state=StreamState.LIVE,
+            title="Live Show",
+        )
+
+        responses = iter(
+            [
+                _make_response(503),
+                _make_response(503),
+                _make_response(200, {"data": [{"stream": {"is_live": False}}]}),
+                _make_response(200, {"data": [{"stream": {"is_live": False}}]}),
+            ]
+        )
+        monkeypatch.setattr(requests, "get", lambda *a, **kw: next(responses))
+
+        # Two consecutive 503 errors must not mark a LIVE stream offline.
+        for expected_errors in (1, 2):
+            assert module._poll_stream_status(platform, status) is False
+            assert platform.last_check_failed is True
+            assert platform.consecutive_errors == expected_errors
+            assert status.state == StreamState.LIVE
+            assert status.consecutive_offline_checks == 0
+
+        # Subsequent valid HTTP 200 offline responses clear last_check_failed
+        # and restore normal 2-check LIVE -> OFFLINE debouncing.
+        assert module._poll_stream_status(platform, status) is False
+        assert platform.last_check_failed is False
+        assert platform.consecutive_errors == 0
+        assert status.state == StreamState.LIVE
+        assert status.consecutive_offline_checks == 1
+
+        assert module._poll_stream_status(platform, status) is True
+        assert platform.last_check_failed is False
+        assert status.state == StreamState.OFFLINE
+        assert status.consecutive_offline_checks == 2
+
+    def test_live_kick_stream_survives_cooldown_without_false_offline(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        platform = KickPlatform()
+        platform.enabled = True
+        platform.use_auth = True
+        platform.access_token = "valid-token"
+        platform.consecutive_errors = platform.max_consecutive_errors
+
+        status = StreamStatus(
+            platform_name="Kick",
+            username="streamer",
+            state=StreamState.LIVE,
+            title="Live Show",
+        )
+
+        # Entering and staying in cooldown must keep last_check_failed=True
+        # and preserve LIVE state without making HTTP requests.
+        monkeypatch.setattr(
+            requests,
+            "get",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("cooldown should skip HTTP request")
+            ),
+        )
+        assert module._poll_stream_status(platform, status) is False
+        assert platform.last_check_failed is True
+        assert status.state == StreamState.LIVE
+        assert status.consecutive_offline_checks == 0
+
+        assert module._poll_stream_status(platform, status) is False
+        assert platform.last_check_failed is True
+        assert status.state == StreamState.LIVE
+        assert status.consecutive_offline_checks == 0
