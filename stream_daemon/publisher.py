@@ -5,10 +5,12 @@ platforms simultaneously, because apparently one wasn't enough. Gotta saturate t
 """
 
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from stream_daemon.ai import AIMessageGenerator
 from stream_daemon.messaging import get_message_for_stream
+from stream_daemon.utils.net import get_post_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +24,8 @@ def post_to_social_async(enabled_social: list,
                          url: str,
                          fallback_messages: list[str],
                          stream_data: dict | None = None,
-                         reply_to_ids: dict[str, str] | None = None) -> dict[str, str | None]:
+                         reply_to_ids: dict[str, str] | None = None,
+                         timeout: float | None = None) -> dict[str, str | None]:
     """
     Post to all social platforms asynchronously using ThreadPoolExecutor.
     
@@ -41,10 +44,19 @@ def post_to_social_async(enabled_social: list,
         fallback_messages: Fallback messages if AI fails
         stream_data: Optional stream metadata for embeds
         reply_to_ids: Optional dict of {social_name: post_id} for threading
+        timeout: Optional override in seconds for waiting on all social posts
+                 (defaults to SETTINGS_POST_TIMEOUT, 60.0s)
         
     Returns:
-        Dict mapping social platform names to post IDs (or None if failed)
+        Dict mapping social platform names to post IDs (or None if failed/timed out)
     """
+    if not enabled_social:
+        return {}
+
+    if timeout is None or not math.isfinite(timeout) or timeout <= 0:
+        effective_timeout = get_post_timeout()
+    else:
+        effective_timeout = float(timeout)
     def post_to_single_platform(social):
         """Helper function to post to a single platform."""
         try:
@@ -83,12 +95,46 @@ def post_to_social_async(enabled_social: list,
             logger.error(f"✗ Error posting to {social.name}: {e}")
             return (social.name, None)
     
-    # Post to all platforms in parallel
-    results = {}
-    with ThreadPoolExecutor(max_workers=len(enabled_social)) as executor:
-        futures = [executor.submit(post_to_single_platform, social) for social in enabled_social]
-        for future in as_completed(futures):
-            social_name, post_id = future.result()
-            results[social_name] = post_id
-    
+    # Post to all platforms in parallel with a hard upper bound so a stuck
+    # worker thread cannot freeze the main polling loop indefinitely.
+    results: dict[str, str | None] = {}
+    executor = ThreadPoolExecutor(
+        max_workers=len(enabled_social),
+        thread_name_prefix="social-post",
+    )
+    timed_out = False
+    future_to_name = {
+        executor.submit(post_to_single_platform, social): social.name
+        for social in enabled_social
+    }
+    try:
+        for future in as_completed(future_to_name, timeout=effective_timeout):
+            social_name = future_to_name[future]
+            try:
+                completed_name, post_id = future.result()
+                results[completed_name] = post_id
+            except Exception as e:  # noqa: BLE001  # one platform failing must not block the others
+                logger.error("✗ Unexpected future error posting to %s (%s)", social_name, type(e).__name__)
+                results[social_name] = None
+    except TimeoutError:
+        timed_out = True
+        pending = [name for fut, name in future_to_name.items() if not fut.done()]
+        for fut, name in future_to_name.items():
+            if fut.done() and name not in results:
+                try:
+                    completed_name, post_id = fut.result()
+                    results[completed_name] = post_id
+                except Exception as e:  # noqa: BLE001  # keep returning completed results
+                    logger.error("✗ Unexpected future error posting to %s (%s)", name, type(e).__name__)
+                    results[name] = None
+        for name in pending:
+            results.setdefault(name, None)
+        logger.error(
+            "⚠ Social publishing timed out after %.1fs; timed-out platforms: %s",
+            effective_timeout,
+            ", ".join(sorted(pending)) if pending else "unknown",
+        )
+    finally:
+        executor.shutdown(wait=not timed_out, cancel_futures=True)
+
     return results

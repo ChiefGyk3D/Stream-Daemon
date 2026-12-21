@@ -16,8 +16,17 @@ import requests
 
 from stream_daemon.config import backend_env_names, get_bool_config, get_secret
 from stream_daemon.platforms.base import StreamingPlatform
+from stream_daemon.utils.net import bounded_retry, get_http_timeout
 
 logger = logging.getLogger(__name__)
+
+
+class _KickTransientHTTPError(Exception):
+    """Internal sentinel for HTTP 5xx responses that should trigger bounded_retry."""
+
+    def __init__(self, response):
+        super().__init__(f"HTTP {response.status_code}")
+        self.response = response
 
 
 class KickPlatform(StreamingPlatform):
@@ -31,6 +40,29 @@ class KickPlatform(StreamingPlatform):
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.error_cooldown_time = None  # Track when error cooldown started
+        self.timeout = get_http_timeout(default=10.0)
+        self.max_attempts = 3
+
+    def _request_with_retry(self, method_fn, *args, **kwargs):
+        """Execute a requests call with bounded timeout and jittered retry on transient errors.
+
+        Retries only requests.Timeout, requests.ConnectionError, and HTTP 5xx.
+        Never retries HTTP 400, 401, 403, or 404.
+        """
+        def _do_request():
+            response = method_fn(*args, timeout=self.timeout, **kwargs)
+            if 500 <= response.status_code < 600:
+                raise _KickTransientHTTPError(response)
+            return response
+
+        try:
+            return bounded_retry(
+                _do_request,
+                max_attempts=self.max_attempts,
+                retryable=(requests.Timeout, requests.ConnectionError, _KickTransientHTTPError),
+            )
+        except _KickTransientHTTPError as exc:
+            return exc.response
         
     def authenticate(self) -> bool:
         """Authenticate with Kick API (optional - falls back to public API)."""
@@ -53,7 +85,9 @@ class KickPlatform(StreamingPlatform):
                     'client_id': client_id,
                     'client_secret': client_secret
                 }
-                response = requests.post(token_url, data=data, headers=headers, timeout=10)
+                response = self._request_with_retry(
+                    requests.post, token_url, data=data, headers=headers
+                )
                 
                 if response.status_code == 200:
                     token_data = response.json()
@@ -160,7 +194,9 @@ class KickPlatform(StreamingPlatform):
             }
             
             params = {'slug': username}
-            response = requests.get(channels_url, headers=headers, params=params, timeout=10)
+            response = self._request_with_retry(
+                requests.get, channels_url, headers=headers, params=params
+            )
             
             if response.status_code != 200:
                 logger.warning(f"Kick channels API failed: {response.status_code}, falling back to public API")
@@ -227,7 +263,7 @@ class KickPlatform(StreamingPlatform):
             'Accept-Language': 'en-US,en;q=0.9',
             'Referer': 'https://kick.com/'
         }
-        response = requests.get(url, headers=headers, timeout=10)
+        response = self._request_with_retry(requests.get, url, headers=headers)
         
         if response.status_code == 200:
             data = response.json()

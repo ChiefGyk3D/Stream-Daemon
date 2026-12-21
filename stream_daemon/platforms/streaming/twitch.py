@@ -9,14 +9,43 @@ Forget curing cancer - someone needs to know when xXGamerBoi420Xx starts his For
 
 import asyncio
 import logging
+import re
 from datetime import UTC
 
 from twitchAPI.twitch import Twitch
 
 from stream_daemon.config import backend_env_names, get_secret
 from stream_daemon.platforms.base import StreamingPlatform
+from stream_daemon.utils.net import bounded_retry, get_http_timeout
 
 logger = logging.getLogger(__name__)
+
+_NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|403|404)\b")
+
+
+def _is_twitch_retryable(exc: Exception) -> bool:
+    """Return True only for transient network/timeout errors, never 401/403/404."""
+    status = getattr(exc, 'status', None) or getattr(exc, 'code', None)
+    if status in (400, 401, 403, 404):
+        return False
+    if isinstance(status, int) and (status == 429 or 500 <= status < 600):
+        return True
+
+    error_lower = str(exc).lower()
+    if _NON_RETRYABLE_STATUS_RE.search(error_lower) or any(
+        marker in error_lower for marker in ('unauthorized', 'forbidden', 'not found')
+    ):
+        return False
+
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+async def _collect_async_iter(async_iter) -> list:
+    """Collect all items from an async iterator."""
+    items = []
+    async for item in async_iter:
+        items.append(item)
+    return items
 
 
 class TwitchPlatform(StreamingPlatform):
@@ -30,6 +59,8 @@ class TwitchPlatform(StreamingPlatform):
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.error_cooldown_time = None  # Track when error cooldown started
+        self.timeout = get_http_timeout()
+        self.max_attempts = 3
         
     def authenticate(self) -> bool:
         """Authenticate with Twitch API with error handling."""
@@ -44,23 +75,30 @@ class TwitchPlatform(StreamingPlatform):
             async def test_auth():
                 client = None
                 try:
-                    client = await Twitch(self.client_id, self.client_secret)
+                    client = await asyncio.wait_for(
+                        Twitch(self.client_id, self.client_secret),
+                        timeout=self.timeout,
+                    )
                     return True
-                except Exception as e:
-                    logger.error(f"Twitch auth test failed: {e}")
-                    raise
                 finally:
                     if client:
-                        await client.close()
-            
-            asyncio.run(test_auth())
+                        try:
+                            await asyncio.wait_for(client.close(), timeout=self.timeout)
+                        except Exception as close_err:  # noqa: BLE001  # best-effort cleanup
+                            logger.debug("Error closing Twitch client (%s)", type(close_err).__name__)
+
+            bounded_retry(
+                lambda: asyncio.run(test_auth()),
+                max_attempts=self.max_attempts,
+                retryable=_is_twitch_retryable,
+            )
             self.enabled = True
             self.consecutive_errors = 0
             logger.info("✓ Twitch authenticated")
             return True
-            
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
-            logger.error(f"✗ Twitch authentication failed: {e}")
+
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type is logged
+            logger.error("✗ Twitch authentication failed (%s)", type(e).__name__)
             self.enabled = False
             return False
     
@@ -103,32 +141,35 @@ class TwitchPlatform(StreamingPlatform):
                 return False, None
             
         try:
-            # Run async check synchronously
+            # Run async check synchronously with bounded timeout per API operation
             async def check_live():
                 client = None
                 try:
-                    client = await Twitch(self.client_id, self.client_secret)
-                    
+                    client = await asyncio.wait_for(
+                        Twitch(self.client_id, self.client_secret),
+                        timeout=self.timeout,
+                    )
+
                     # Get user info with timeout protection
-                    user_generator = client.get_users(logins=[username])
-                    users = []
-                    async for user in user_generator:
-                        users.append(user)
-                    
+                    users = await asyncio.wait_for(
+                        _collect_async_iter(client.get_users(logins=[username])),
+                        timeout=self.timeout,
+                    )
+
                     if not users:
                         logger.debug(f"Twitch user '{username}' not found")
                         return False, None
-                    
+
                     user_id = users[0].id
-                    
-                    # Check stream status
-                    stream_generator = client.get_streams(user_id=[user_id])
-                    streams = []
-                    async for stream in stream_generator:
-                        streams.append(stream)
-                    
+
+                    # Check stream status with timeout protection
+                    streams = await asyncio.wait_for(
+                        _collect_async_iter(client.get_streams(user_id=[user_id])),
+                        timeout=self.timeout,
+                    )
+
                     live_streams = [s for s in streams if s.type == 'live']
-                    
+
                     if live_streams:
                         stream = live_streams[0]
                         # Return stream data with safe field access
@@ -140,24 +181,28 @@ class TwitchPlatform(StreamingPlatform):
                         }
                         return True, stream_data
                     return False, None
-                    
+
                 except TimeoutError:
-                    logger.error(f"Twitch API timeout checking {username}")
+                    logger.debug("Twitch API timeout checking %s", username)
                     raise
                 except Exception as e:
-                    logger.error(f"Error in Twitch async check for {username}: {e}")
+                    logger.debug("Error in Twitch async check for %s (%s)", username, type(e).__name__)
                     raise
                 finally:
                     if client:
                         try:
-                            await client.close()
-                        except Exception as e:  # noqa: BLE001  # best-effort cleanup; error is logged
-                            logger.debug(f"Error closing Twitch client: {e}")
-            
-            result = asyncio.run(check_live())
+                            await asyncio.wait_for(client.close(), timeout=self.timeout)
+                        except Exception as close_err:  # noqa: BLE001  # best-effort cleanup
+                            logger.debug("Error closing Twitch client (%s)", type(close_err).__name__)
+
+            result = bounded_retry(
+                lambda: asyncio.run(check_live()),
+                max_attempts=self.max_attempts,
+                retryable=_is_twitch_retryable,
+            )
             self.consecutive_errors = 0  # Reset on success
             return result
-            
+
         except TimeoutError:
             self.consecutive_errors += 1
             logger.error(f"⚠ Twitch API timeout for {username}")
@@ -167,12 +212,12 @@ class TwitchPlatform(StreamingPlatform):
             if self.consecutive_errors >= self.max_consecutive_errors:
                 logger.error("   ⏰ Twitch will enter cooldown to prevent API abuse")
             return False, None
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; only sanitized error type is logged
             self.consecutive_errors += 1
             error_str = str(e)
             error_type = type(e).__name__
-            
-            logger.error(f"⚠ Error checking Twitch/{username} ({error_type}): {e}")
+
+            logger.error("⚠ Error checking Twitch/%s (%s)", username, error_type)
             logger.error(f"   Consecutive errors: {self.consecutive_errors}/{self.max_consecutive_errors}")
             
             # Provide specific guidance based on error type
