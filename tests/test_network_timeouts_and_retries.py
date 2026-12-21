@@ -834,12 +834,20 @@ class TestKickTimeoutsAndRetries:
 
 
 class TestPublisherBoundedTimeout:
-    """publisher.post_to_social_async bounds slow workers and never hangs."""
+    """publisher.post_to_social_async bounds slow workers, caps in-flight slots, and guards deadlines."""
 
-    def test_returns_completed_platforms_and_does_not_hang_on_stuck_worker(
+    @pytest.fixture(autouse=True)
+    def reset_publisher(self):
+        publisher._reset_publisher_state(wait=True)
+        yield
+        publisher._reset_publisher_state(wait=True)
+
+    def test_returns_completed_platforms_and_reconciles_late_post(
         self, monkeypatch, caplog
     ):
         release_stuck = threading.Event()
+        late_done = threading.Event()
+        late_results: dict[str, str] = {}
 
         class FastSocial:
             name = "Mastodon"
@@ -852,7 +860,7 @@ class TestPublisherBoundedTimeout:
 
             def post(self, message, **kwargs):
                 release_stuck.wait(timeout=5.0)
-                return "slow-never"
+                return "slow-late-999"
 
         monkeypatch.setattr(
             publisher,
@@ -864,7 +872,7 @@ class TestPublisherBoundedTimeout:
         started = time.monotonic()
 
         try:
-            with caplog.at_level(logging.ERROR, logger=publisher.__name__):
+            with caplog.at_level(logging.WARNING, logger=publisher.__name__):
                 results = publisher.post_to_social_async(
                     enabled_social=[FastSocial(), StuckSocial()],
                     ai_generator=ai_gen,
@@ -875,15 +883,172 @@ class TestPublisherBoundedTimeout:
                     url="https://twitch.tv/tester",
                     fallback_messages=["Live!"],
                     timeout=0.15,
+                    late_results=late_results,
                 )
             elapsed = time.monotonic() - started
+
+            assert elapsed < 1.5
+            assert results["Mastodon"] == "masto-123"
+            assert results["SlowNet"] is None
+            assert "SlowNet" in caplog.text
+
+            # Now let the already in-flight SlowNet post finish and verify late reconciliation
+            with publisher._STATE_LOCK:
+                in_flight = publisher._IN_FLIGHT_PLATFORMS.get("SlowNet")
+            assert in_flight is not None
+            in_flight.add_done_callback(lambda _fut: late_done.set())
+
+            release_stuck.set()
+            assert late_done.wait(timeout=2.0)
+
+            # Wait briefly for callback to populate late_results and clear in-flight slot
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with publisher._STATE_LOCK:
+                    slot_cleared = "SlowNet" not in publisher._IN_FLIGHT_PLATFORMS
+                if slot_cleared and "SlowNet" in late_results:
+                    break
+                time.sleep(0.01)
+
+            assert late_results == {"SlowNet": "slow-late-999"}
+            assert "slow-late-999" in caplog.text
+            with publisher._STATE_LOCK:
+                assert "SlowNet" not in publisher._IN_FLIGHT_PLATFORMS
         finally:
             release_stuck.set()
 
-        assert elapsed < 1.5
-        assert results["Mastodon"] == "masto-123"
-        assert results["SlowNet"] is None
-        assert "SlowNet" in caplog.text
+    def test_repeated_timeouts_do_not_accumulate_stuck_threads(
+        self, monkeypatch, caplog
+    ):
+        release_stuck = threading.Event()
+        entered_stuck_post = threading.Event()
+        stuck_calls = 0
+        stuck_lock = threading.Lock()
+        healthy_calls = 0
+
+        class HealthySocial:
+            name = "Mastodon"
+
+            def post(self, message, **kwargs):
+                nonlocal healthy_calls
+                healthy_calls += 1
+                return f"masto-{healthy_calls}"
+
+        class StuckSocial:
+            name = "StuckNet"
+
+            def post(self, message, **kwargs):
+                nonlocal stuck_calls
+                with stuck_lock:
+                    stuck_calls += 1
+                entered_stuck_post.set()
+                release_stuck.wait(timeout=5.0)
+                return "stuck-id"
+
+        monkeypatch.setattr(
+            publisher,
+            "get_message_for_stream",
+            lambda **kwargs: "Live now!",
+        )
+        ai_gen = MagicMock(enabled=False)
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=publisher.__name__):
+                res1 = publisher.post_to_social_async(
+                    enabled_social=[HealthySocial(), StuckSocial()],
+                    ai_generator=ai_gen,
+                    is_stream_start=True,
+                    platform_name="Twitch",
+                    username="tester",
+                    title="Stream 1",
+                    url="https://twitch.tv/tester",
+                    fallback_messages=["Live!"],
+                    timeout=0.1,
+                )
+                assert entered_stuck_post.wait(timeout=1.0)
+
+                res2 = publisher.post_to_social_async(
+                    enabled_social=[HealthySocial(), StuckSocial()],
+                    ai_generator=ai_gen,
+                    is_stream_start=True,
+                    platform_name="Twitch",
+                    username="tester",
+                    title="Stream 2",
+                    url="https://twitch.tv/tester",
+                    fallback_messages=["Live!"],
+                    timeout=0.1,
+                )
+                res3 = publisher.post_to_social_async(
+                    enabled_social=[HealthySocial(), StuckSocial()],
+                    ai_generator=ai_gen,
+                    is_stream_start=True,
+                    platform_name="Twitch",
+                    username="tester",
+                    title="Stream 3",
+                    url="https://twitch.tv/tester",
+                    fallback_messages=["Live!"],
+                    timeout=0.1,
+                )
+
+            assert res1 == {"Mastodon": "masto-1", "StuckNet": None}
+            assert res2 == {"Mastodon": "masto-2", "StuckNet": None}
+            assert res3 == {"Mastodon": "masto-3", "StuckNet": None}
+            # Only 1 worker ever entered StuckSocial.post across 3 consecutive calls
+            assert stuck_calls == 1
+            assert healthy_calls == 3
+            assert "previous publish worker is still in flight" in caplog.text
+        finally:
+            release_stuck.set()
+
+    def test_slow_message_generation_aborts_before_calling_post(
+        self, monkeypatch, caplog
+    ):
+        release_llm = threading.Event()
+        llm_started = threading.Event()
+        post_called = threading.Event()
+
+        def slow_message_gen(**kwargs):
+            llm_started.set()
+            release_llm.wait(timeout=5.0)
+            return "Too-late AI message"
+
+        class GuardedSocial:
+            name = "Discord"
+
+            def post(self, message, **kwargs):
+                post_called.set()
+                return "discord-should-not-post"
+
+        monkeypatch.setattr(publisher, "get_message_for_stream", slow_message_gen)
+        ai_gen = MagicMock(enabled=True)
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=publisher.__name__):
+                results = publisher.post_to_social_async(
+                    enabled_social=[GuardedSocial()],
+                    ai_generator=ai_gen,
+                    is_stream_start=True,
+                    platform_name="Twitch",
+                    username="tester",
+                    title="Stream Title",
+                    url="https://twitch.tv/tester",
+                    fallback_messages=["Live!"],
+                    timeout=0.1,
+                )
+                assert llm_started.wait(timeout=1.0)
+                assert results == {"Discord": None}
+
+                # Release the slow message generator after deadline has expired
+                with publisher._STATE_LOCK:
+                    in_flight = publisher._IN_FLIGHT_PLATFORMS.get("Discord")
+                release_llm.set()
+                if in_flight is not None:
+                    in_flight.result(timeout=2.0)
+
+            assert not post_called.is_set()
+            assert "publish deadline expired during message generation" in caplog.text
+        finally:
+            release_llm.set()
 
     def test_empty_enabled_social_returns_empty_dict(self):
         ai_gen = MagicMock(enabled=False)
