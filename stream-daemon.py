@@ -14,6 +14,7 @@ import sys
 import time
 
 from dotenv import load_dotenv
+from hypeman_social.config.secrets import _doppler_project_values
 from hypeman_social.observability import HealthState, start_health_server
 
 from stream_daemon.ai import AIMessageGenerator
@@ -26,8 +27,10 @@ from stream_daemon.config import (
     get_int_config,
     get_secret,
     get_usernames,
+    is_placeholder,
 )
 from stream_daemon.config.preflight import enforce_required_secrets
+from stream_daemon.config.secrets import raw_doppler_secret
 from stream_daemon.models import StreamState, StreamStatus
 from stream_daemon.platforms.social import (
     BlueskyPlatform,
@@ -58,22 +61,44 @@ load_dotenv()
 logger.info("Environment variables loaded")
 
 
+def _has_secret_configured(platform_name: str, key: str) -> bool:
+    """Return True if a non-placeholder secret exists via secrets backend or env."""
+    if get_secret(platform_name, key, **backend_env_names(platform_name)):
+        return True
+    if os.getenv('DOPPLER_TOKEN'):
+        raw_doppler = raw_doppler_secret(_doppler_project_values(), platform_name, key)
+        if raw_doppler and not is_placeholder(raw_doppler):
+            return True
+    raw_env = os.getenv(f'{platform_name.upper()}_{key.upper()}', '').strip()
+    return bool(raw_env and not is_placeholder(raw_env))
+
+
+def _has_real_config_value(value: str | None) -> bool:
+    """Return True if a config value is present and not a template placeholder."""
+    return bool(value and str(value).strip() and not is_placeholder(value))
+
+
 def _is_streaming_platform_expected(platform) -> bool:
-    """Return True if a streaming platform is explicitly enabled or implicitly configured."""
+    """Return True if a streaming platform is explicitly enabled or implicitly configured.
+
+    Evaluated purely from configuration and secrets before authenticate() runs,
+    so an early auth failure never hides a configured platform.
+    """
     enable_raw = get_config(platform.name, 'enable')
     if enable_raw is not None:
         return get_bool_config(platform.name, 'enable', default=False)
-    # When *_ENABLE is unset, Twitch and YouTube still start when credentials are present.
+    # When *_ENABLE is unset, Twitch and YouTube still start when configured.
     if platform.name == 'Twitch':
-        return bool(
-            getattr(platform, 'client_id', None)
-            and getattr(platform, 'client_secret', None)
+        has_creds = (
+            _has_secret_configured('Twitch', 'client_id')
+            and _has_secret_configured('Twitch', 'client_secret')
         )
+        has_usernames = any(_has_real_config_value(u) for u in get_usernames('Twitch'))
+        return has_creds or has_usernames
     if platform.name == 'YouTube':
-        return bool(
-            get_secret('YouTube', 'api_key', **backend_env_names('YouTube'))
-            and getattr(platform, 'username', None)
-        )
+        has_api_key = _has_secret_configured('YouTube', 'api_key')
+        has_channel_id = _has_real_config_value(get_config('YouTube', 'channel_id'))
+        return has_api_key or has_channel_id
     return False
 
 
@@ -113,9 +138,10 @@ def main():
     enabled_streaming = []
     failed_streaming = []
     for platform in streaming_platforms:
+        expected = _is_streaming_platform_expected(platform)
         if platform.authenticate():
             enabled_streaming.append(platform)
-        elif _is_streaming_platform_expected(platform):
+        elif expected:
             failed_streaming.append(platform.name)
 
     if failed_streaming:
@@ -142,9 +168,10 @@ def main():
     enabled_social = []
     failed_social = []
     for platform in social_platforms:
+        expected = _is_social_platform_expected(platform)
         if platform.authenticate():
             enabled_social.append(platform)
-        elif _is_social_platform_expected(platform):
+        elif expected:
             failed_social.append(platform.name)
 
     if failed_social:

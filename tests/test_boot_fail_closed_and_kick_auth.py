@@ -39,9 +39,12 @@ ENV_VARS = [
     "TWITCH_CLIENT_ID",
     "TWITCH_CLIENT_SECRET",
     "TWITCH_USERNAME",
+    "TWITCH_USERNAMES",
     "YOUTUBE_ENABLE",
     "YOUTUBE_API_KEY",
     "YOUTUBE_USERNAME",
+    "YOUTUBE_USERNAMES",
+    "YOUTUBE_CHANNEL_ID",
     "KICK_ENABLE",
     "KICK_CLIENT_ID",
     "KICK_CLIENT_SECRET",
@@ -318,13 +321,40 @@ class TestMainStartupFailClosed:
         self, monkeypatch, caplog
     ):
         module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("TWITCH_CLIENT_ID", REAL)
+        monkeypatch.setenv("TWITCH_CLIENT_SECRET", REAL)
+        monkeypatch.setenv("KICK_ENABLE", "True")
+
+        monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
+        # authenticate() fails before populating client_id/client_secret on instance.
+        monkeypatch.setattr(
+            module,
+            "TwitchPlatform",
+            self._stub_platform("Twitch", False, client_id=None, client_secret=None),
+        )
+        monkeypatch.setattr(
+            module, "YouTubePlatform", self._stub_platform("YouTube", False)
+        )
+        monkeypatch.setattr(module, "KickPlatform", self._stub_platform("Kick", True))
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main()
+
+        assert exc.value.code == 1
+        assert "Twitch" in caplog.text
+
+    def test_implicit_twitch_with_username_fails_closed_before_attr_assignment(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("TWITCH_USERNAME", "real_streamer")
         monkeypatch.setenv("KICK_ENABLE", "True")
 
         monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
         monkeypatch.setattr(
             module,
             "TwitchPlatform",
-            self._stub_platform("Twitch", False, client_id=REAL, client_secret=REAL),
+            self._stub_platform("Twitch", False, client_id=None, client_secret=None),
         )
         monkeypatch.setattr(
             module, "YouTubePlatform", self._stub_platform("YouTube", False)
@@ -348,10 +378,11 @@ class TestMainStartupFailClosed:
         monkeypatch.setattr(
             module, "TwitchPlatform", self._stub_platform("Twitch", False)
         )
+        # authenticate() fails before assigning username on instance.
         monkeypatch.setattr(
             module,
             "YouTubePlatform",
-            self._stub_platform("YouTube", False, username="@streamer"),
+            self._stub_platform("YouTube", False, username=None),
         )
         monkeypatch.setattr(module, "KickPlatform", self._stub_platform("Kick", True))
 
@@ -639,7 +670,9 @@ class TestKickAuthenticationAndRefresh:
             ("https://api.kick.com/public/v1/channels", "Bearer fresh-token"),
         ]
 
-    def test_kick_oauth_401_does_not_loop_if_retry_also_returns_401(self, monkeypatch):
+    def test_kick_oauth_401_does_not_loop_or_fallback_if_retry_also_returns_401(
+        self, monkeypatch
+    ):
         platform = KickPlatform()
         platform.enabled = True
         platform.use_auth = True
@@ -663,7 +696,7 @@ class TestKickAuthenticationAndRefresh:
             get_urls.append(url)
             if "api.kick.com" in url:
                 return _make_response(401)
-            return _make_response(403)
+            raise AssertionError("public API must not be called in OAuth mode")
 
         monkeypatch.setattr(requests, "get", fake_get)
 
@@ -673,7 +706,6 @@ class TestKickAuthenticationAndRefresh:
         assert get_urls == [
             "https://api.kick.com/public/v1/channels",
             "https://api.kick.com/public/v1/channels",
-            "https://kick.com/api/v2/channels/streamer/livestream",
         ]
         assert platform.consecutive_errors == 1
 
@@ -755,7 +787,33 @@ class TestKickAuthenticationAndRefresh:
         assert platform.authenticate() is False
         assert platform.enabled is False
 
-    def test_kick_authenticated_fallback_does_not_call_check_public_twice_on_error(
+    def test_kick_authenticated_401_refresh_failure_never_calls_public_api(
+        self, monkeypatch
+    ):
+        platform = KickPlatform()
+        platform.enabled = True
+        platform.use_auth = True
+        platform.client_id = REAL
+        platform.client_secret = REAL
+        platform.access_token = "expired-token"
+
+        monkeypatch.setattr(requests, "post", lambda *a, **kw: _make_response(500))
+
+        public_called = []
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            if "api.kick.com" in url:
+                return _make_response(401)
+            public_called.append(url)
+            return _make_response(200, {"data": None})
+
+        monkeypatch.setattr(requests, "get", fake_get)
+
+        assert platform.is_live("streamer") == (False, None)
+        assert public_called == []
+        assert platform.consecutive_errors == 1
+
+    def test_kick_authenticated_503_never_calls_public_and_triggers_cooldown(
         self, monkeypatch
     ):
         platform = KickPlatform()
@@ -763,19 +821,27 @@ class TestKickAuthenticationAndRefresh:
         platform.use_auth = True
         platform.access_token = "valid-token"
 
+        auth_calls = []
         public_calls = []
 
         def fake_get(url, headers=None, params=None, timeout=None):
             if "api.kick.com" in url:
+                auth_calls.append(url)
                 return _make_response(503)
             public_calls.append(url)
-            raise requests.ConnectionError("public endpoint timed out")
+            return _make_response(200, {"data": None})
 
         monkeypatch.setattr(requests, "get", fake_get)
 
+        for expected in range(1, platform.max_consecutive_errors + 1):
+            assert platform.is_live("streamer") == (False, None)
+            assert platform.consecutive_errors == expected
+
+        # Next call enters cooldown without issuing another HTTP request.
         assert platform.is_live("streamer") == (False, None)
-        assert len(public_calls) == 1
-        assert platform.consecutive_errors == 1
+        assert len(auth_calls) == platform.max_consecutive_errors
+        assert public_calls == []
+        assert platform.error_cooldown_time is not None
 
     def test_kick_auth_errors_do_not_log_raw_exception_details(
         self, monkeypatch, caplog
@@ -801,18 +867,18 @@ class TestKickAuthenticationAndRefresh:
             platform.enabled = True
             platform.use_auth = True
             platform.access_token = "tok"
-            monkeypatch.setattr(
-                requests,
-                "get",
-                lambda url, **kw: (
-                    (_ for _ in ()).throw(
-                        requests.ConnectionError(f"bearer {secret_marker}")
-                    )
-                    if "api.kick.com" in url
-                    else _make_response(200, {"data": None})
-                ),
-            )
+            public_calls = []
+
+            def fake_get(url, **kw):
+                if "api.kick.com" in url:
+                    raise requests.ConnectionError(f"bearer {secret_marker}")
+                public_calls.append(url)
+                return _make_response(200, {"data": None})
+
+            monkeypatch.setattr(requests, "get", fake_get)
             assert platform.is_live("streamer") == (False, None)
 
+        assert public_calls == []
+        assert platform.consecutive_errors == 1
         assert secret_marker not in caplog.text
         assert "ConnectionError" in caplog.text

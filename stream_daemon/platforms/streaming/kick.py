@@ -249,9 +249,26 @@ class KickPlatform(StreamingPlatform):
             
             return False, None
     
+    def _record_authenticated_error(self, reason: str) -> tuple[bool, dict | None]:
+        """Increment error counter and log cooldown transition for authenticated Kick checks."""
+        self.consecutive_errors += 1
+        logger.warning(
+            "⚠ Authenticated Kick check failed (%s) (consecutive errors: %d/%d)",
+            reason,
+            self.consecutive_errors,
+            self.max_consecutive_errors,
+        )
+        if self.consecutive_errors >= self.max_consecutive_errors:
+            logger.error("   ⏰ Kick will enter cooldown to prevent API abuse")
+        return False, None
+
     def _check_authenticated(self, username: str) -> tuple[bool, dict | None]:
-        """Check stream status using authenticated official Kick API."""
-        fallback_to_public = False
+        """Check stream status using authenticated official Kick API.
+
+        Does not fall back to the unauthenticated public API: an auth or API
+        error increments consecutive_errors instead of letting a degraded
+        public-endpoint response reset errors and trigger false offline alerts.
+        """
         try:
             # Use the /channels endpoint with slug parameter (works better than searching livestreams)
             channels_url = "https://api.kick.com/public/v1/channels"
@@ -271,64 +288,52 @@ class KickPlatform(StreamingPlatform):
                 logger.warning(
                     "⚠ Kick channels API returned 401 Unauthorized; refreshing OAuth token and retrying once"
                 )
-                if self._refresh_access_token():
-                    response = _get_channels()
-                else:
-                    logger.warning("⚠ Kick OAuth token refresh failed, falling back to public API")
-                    fallback_to_public = True
+                if not self._refresh_access_token():
+                    return self._record_authenticated_error("OAuth token refresh failed")
+                response = _get_channels()
 
-            if not fallback_to_public and response.status_code != 200:
-                logger.warning(f"Kick channels API failed: {response.status_code}, falling back to public API")
-                fallback_to_public = True
+            if response.status_code != 200:
+                return self._record_authenticated_error(f"HTTP {response.status_code}")
 
-            if not fallback_to_public:
-                result = response.json()
-                channels = result.get('data', [])
+            result = response.json()
+            channels = result.get('data', [])
 
-                if not channels:
-                    # Channel not found or offline (successful API response)
-                    self.consecutive_errors = 0
-                    return False, None
-
-                channel = channels[0]
-
-                # Check if livestream is active
-                stream = channel.get('stream', {})
-                is_live = stream.get('is_live', False)
-
-                if not is_live:
-                    self.consecutive_errors = 0
-                    return False, None
-
-                # Extract stream information
-                stream_title = channel.get('stream_title', 'Live Stream')
-                viewer_count = stream.get('viewer_count')
-                thumbnail_url = stream.get('thumbnail')
-
-                category = channel.get('category', {})
-                game_name = category.get('name') if isinstance(category, dict) else None
-
-                stream_data = {
-                    'title': stream_title,
-                    'viewer_count': int(viewer_count) if viewer_count is not None else None,
-                    'thumbnail_url': thumbnail_url,
-                    'game_name': game_name
-                }
-
-                # Reset error counter on success
+            if not channels:
+                # Channel not found or offline (successful API response)
                 self.consecutive_errors = 0
-                return True, stream_data
+                return False, None
+
+            channel = channels[0]
+
+            # Check if livestream is active
+            stream = channel.get('stream', {})
+            is_live = stream.get('is_live', False)
+
+            if not is_live:
+                self.consecutive_errors = 0
+                return False, None
+
+            # Extract stream information
+            stream_title = channel.get('stream_title', 'Live Stream')
+            viewer_count = stream.get('viewer_count')
+            thumbnail_url = stream.get('thumbnail')
+
+            category = channel.get('category', {})
+            game_name = category.get('name') if isinstance(category, dict) else None
+
+            stream_data = {
+                'title': stream_title,
+                'viewer_count': int(viewer_count) if viewer_count is not None else None,
+                'thumbnail_url': thumbnail_url,
+                'game_name': game_name
+            }
+
+            # Reset error counter on success
+            self.consecutive_errors = 0
+            return True, stream_data
 
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type is logged
-            logger.warning(
-                "Authenticated Kick check failed (%s); falling back to public API",
-                type(e).__name__,
-            )
-            fallback_to_public = True
-
-        if fallback_to_public:
-            return self._check_public(username)
-        return False, None
+            return self._record_authenticated_error(type(e).__name__)
     
     def _check_public(self, username: str) -> tuple[bool, dict | None]:
         """Check stream status using public API (fallback)."""
