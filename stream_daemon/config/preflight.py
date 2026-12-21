@@ -35,6 +35,7 @@ from .secrets import (
     backend_env_names,
     is_placeholder,
     known_env_name,
+    raw_doppler_secret,
     secret_env_name,
 )
 
@@ -112,8 +113,13 @@ def _status(platform: str, key: str) -> str:
     # env), so a value held in a secrets manager counts.
     value = _library_get_secret(platform, key, **backend_env_names(platform))
     if value is None:
-        # The library already drops its own upper-case YOUR_ placeholders, so a
-        # raw env value that is set but unusable is reported as a placeholder.
+        # The library drops upper-case YOUR_ placeholders in both Doppler and
+        # env, so check raw Doppler values (when Doppler is active) and raw
+        # env values to report placeholders instead of missing.
+        if os.getenv(_DOPPLER_VAR):
+            doppler_raw = raw_doppler_secret(_doppler_project_values(), platform, key)
+            if doppler_raw:
+                return _PLACEHOLDER
         return _PLACEHOLDER if (raw and raw.strip()) else _MISSING
     return _PLACEHOLDER if is_placeholder(value) else _OK
 
@@ -190,9 +196,11 @@ def ensure_doppler_loaded(
     Returns True when Doppler is not configured or returns at least one value,
     and False if Doppler remains unreachable/empty after all attempts.
     """
-    doppler_token = os.getenv(_DOPPLER_VAR, '')
-    if not doppler_token.strip():
+    doppler_token = os.getenv(_DOPPLER_VAR)
+    if not doppler_token:
         return True
+    if not doppler_token.strip():
+        return False
 
     attempts = max(1, int(max_attempts))
     delay = max(0.0, float(retry_delay))
@@ -248,11 +256,13 @@ def check_required_secrets(
     """Return one finding per problem; an empty list means start-up may go on."""
     found = []
 
-    doppler = os.getenv(_DOPPLER_VAR, '')
-    if doppler.strip() and is_placeholder(doppler):
-        found.append(Finding(_DOPPLER_VAR, Reason.PLACEHOLDER))
-    elif os.getenv('SECRETS_MANAGER', 'none').lower() == 'doppler' \
-            and not doppler.strip():
+    doppler = os.getenv(_DOPPLER_VAR)
+    if doppler:
+        if not doppler.strip():
+            found.append(Finding(_DOPPLER_VAR, Reason.UNUSABLE))
+        elif is_placeholder(doppler):
+            found.append(Finding(_DOPPLER_VAR, Reason.PLACEHOLDER))
+    elif os.getenv('SECRETS_MANAGER', 'none').lower() == 'doppler':
         found.append(Finding(_DOPPLER_VAR, Reason.MISSING))
     if os.getenv('SECRETS_MANAGER', 'none').lower() == 'vault' \
             and is_placeholder(os.getenv(_VAULT_VAR)):
@@ -261,7 +271,7 @@ def check_required_secrets(
         # A bad manager token would make every lookup below call out with it.
         return found
 
-    if doppler.strip():
+    if doppler:
         loaded = ensure_doppler_loaded(
             max_attempts=_doppler_startup_attempts(doppler_attempts),
             retry_delay=_doppler_retry_delay(doppler_retry_delay),

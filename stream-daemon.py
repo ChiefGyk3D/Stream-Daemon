@@ -59,10 +59,11 @@ logger.info("Environment variables loaded")
 
 
 def _is_streaming_platform_expected(platform) -> bool:
-    """Return True if a streaming platform is explicitly enabled or configured with credentials."""
-    if get_bool_config(platform.name, 'enable', default=False):
-        return True
-    # Twitch and YouTube also start when credentials are present without *_ENABLE.
+    """Return True if a streaming platform is explicitly enabled or implicitly configured."""
+    enable_raw = get_config(platform.name, 'enable')
+    if enable_raw is not None:
+        return get_bool_config(platform.name, 'enable', default=False)
+    # When *_ENABLE is unset, Twitch and YouTube still start when credentials are present.
     if platform.name == 'Twitch':
         return bool(
             getattr(platform, 'client_id', None)

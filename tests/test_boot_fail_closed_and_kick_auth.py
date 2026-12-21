@@ -17,10 +17,13 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from hypeman_social.config.secrets import reset_secret_cache
 
 from stream_daemon.config import preflight
 from stream_daemon.config.preflight import Finding, Reason
 from stream_daemon.platforms.streaming.kick import KickPlatform
+from stream_daemon.platforms.streaming.twitch import TwitchPlatform
+from stream_daemon.platforms.streaming.youtube import YouTubePlatform
 
 REAL = "k3Jd9sLq2VxP7mTz"
 REAL_DOPPLER = "dp.st.prd.k3Jd9sLq2VxP7mTz"
@@ -31,6 +34,7 @@ ENV_VARS = [
     "DOPPLER_STARTUP_RETRY_DELAY",
     "SECRETS_MANAGER",
     "SECRETS_VAULT_TOKEN",
+    "SECRETS_DOPPLER_KICK_SECRET_NAME",
     "TWITCH_ENABLE",
     "TWITCH_CLIENT_ID",
     "TWITCH_CLIENT_SECRET",
@@ -61,12 +65,16 @@ ENV_VARS = [
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
+    reset_secret_cache()
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SECRETS_MANAGER", "none")
+    yield
+    reset_secret_cache()
 
 
-def _load_main_module():
+def _load_main_module(monkeypatch):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: False)
     path = Path(__file__).parent.parent / "stream-daemon.py"
     spec = importlib.util.spec_from_file_location("stream_daemon_entry", path)
     module = importlib.util.module_from_spec(spec)
@@ -162,6 +170,12 @@ class TestDopplerStartupFailClosed:
         findings = preflight.check_required_secrets()
         assert findings == [Finding("DOPPLER_TOKEN", Reason.MISSING)]
 
+    def test_whitespace_only_doppler_token_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("DOPPLER_TOKEN", "   ")
+        findings = preflight.check_required_secrets()
+        assert findings == [Finding("DOPPLER_TOKEN", Reason.UNUSABLE)]
+        assert preflight.ensure_doppler_loaded(max_attempts=1, retry_delay=0) is False
+
 
 class TestStreamingPreflightSecrets:
     """Enabled streaming platforms validate required secrets in preflight."""
@@ -223,6 +237,43 @@ class TestStreamingPreflightSecrets:
         monkeypatch.setenv("KICK_CLIENT_ID", "your_kick_client_id")
         assert preflight.check_required_secrets() == []
 
+    def test_kick_doppler_uppercase_placeholder_detected_in_preflight(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("DOPPLER_TOKEN", REAL_DOPPLER)
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        doppler_values = {"KICK_CLIENT_ID": "YOUR_KICK_CLIENT_ID"}
+        monkeypatch.setattr(
+            preflight, "_doppler_project_values", lambda: doppler_values
+        )
+        monkeypatch.setattr(
+            "hypeman_social.config.secrets._doppler_project_values",
+            lambda: doppler_values,
+        )
+
+        assert preflight.check_required_secrets(
+            doppler_attempts=1, doppler_retry_delay=0
+        ) == [Finding("KICK_CLIENT_ID", Reason.PLACEHOLDER)]
+
+    def test_kick_doppler_custom_prefix_uppercase_placeholder_detected_in_preflight(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("DOPPLER_TOKEN", REAL_DOPPLER)
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv("SECRETS_DOPPLER_KICK_SECRET_NAME", "kick_prod")
+        doppler_values = {"KICK_PROD_CLIENT_ID": "YOUR_KICK_CLIENT_ID"}
+        monkeypatch.setattr(
+            preflight, "_doppler_project_values", lambda: doppler_values
+        )
+        monkeypatch.setattr(
+            "hypeman_social.config.secrets._doppler_project_values",
+            lambda: doppler_values,
+        )
+
+        assert preflight.check_required_secrets(
+            doppler_attempts=1, doppler_retry_delay=0
+        ) == [Finding("KICK_CLIENT_ID", Reason.PLACEHOLDER)]
+
 
 class TestMainStartupFailClosed:
     """stream-daemon.py must exit non-zero if any enabled platform fails startup auth."""
@@ -244,7 +295,7 @@ class TestMainStartupFailClosed:
     def test_enabled_streaming_auth_failure_exits_instead_of_running_degraded(
         self, monkeypatch, caplog
     ):
-        module = _load_main_module()
+        module = _load_main_module(monkeypatch)
         monkeypatch.setenv("TWITCH_ENABLE", "True")
         monkeypatch.setenv("KICK_ENABLE", "True")
 
@@ -266,7 +317,7 @@ class TestMainStartupFailClosed:
     def test_implicit_twitch_with_credentials_fails_closed_on_auth_error(
         self, monkeypatch, caplog
     ):
-        module = _load_main_module()
+        module = _load_main_module(monkeypatch)
         monkeypatch.setenv("KICK_ENABLE", "True")
 
         monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
@@ -286,10 +337,87 @@ class TestMainStartupFailClosed:
         assert exc.value.code == 1
         assert "Twitch" in caplog.text
 
+    def test_implicit_youtube_with_credentials_fails_closed_on_auth_error(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv("YOUTUBE_API_KEY", REAL)
+
+        monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
+        monkeypatch.setattr(
+            module, "TwitchPlatform", self._stub_platform("Twitch", False)
+        )
+        monkeypatch.setattr(
+            module,
+            "YouTubePlatform",
+            self._stub_platform("YouTube", False, username="@streamer"),
+        )
+        monkeypatch.setattr(module, "KickPlatform", self._stub_platform("Kick", True))
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main()
+
+        assert exc.value.code == 1
+        assert "YouTube" in caplog.text
+
+    def test_explicit_false_disables_twitch_and_youtube_even_with_credentials(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("TWITCH_ENABLE", "False")
+        monkeypatch.setenv("TWITCH_CLIENT_ID", REAL)
+        monkeypatch.setenv("TWITCH_CLIENT_SECRET", REAL)
+        monkeypatch.setenv("YOUTUBE_ENABLE", "False")
+        monkeypatch.setenv("YOUTUBE_API_KEY", REAL)
+        monkeypatch.setenv("YOUTUBE_USERNAME", "@streamer")
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv("MASTODON_ENABLE_POSTING", "True")
+
+        # Direct platform authenticate() respects explicit False without network calls.
+        assert TwitchPlatform().authenticate() is False
+        assert YouTubePlatform().authenticate() is False
+
+        monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
+        monkeypatch.setattr(
+            module,
+            "TwitchPlatform",
+            self._stub_platform("Twitch", False, client_id=REAL, client_secret=REAL),
+        )
+        monkeypatch.setattr(
+            module,
+            "YouTubePlatform",
+            self._stub_platform("YouTube", False, username="@streamer"),
+        )
+        monkeypatch.setattr(module, "KickPlatform", self._stub_platform("Kick", True))
+        monkeypatch.setattr(
+            module, "MastodonPlatform", self._stub_platform("Mastodon", True)
+        )
+        monkeypatch.setattr(
+            module, "BlueskyPlatform", self._stub_platform("Bluesky", False)
+        )
+        monkeypatch.setattr(
+            module, "DiscordPlatform", self._stub_platform("Discord", False)
+        )
+        monkeypatch.setattr(
+            module, "MatrixPlatform", self._stub_platform("Matrix", False)
+        )
+
+        class _StopAfterAuth(Exception):
+            pass
+
+        def stop_at_ai():
+            raise _StopAfterAuth
+
+        monkeypatch.setattr(module, "AIMessageGenerator", stop_at_ai)
+
+        with pytest.raises(_StopAfterAuth):
+            module.main()
+
     def test_enabled_social_auth_failure_exits_instead_of_running_degraded(
         self, monkeypatch, caplog
     ):
-        module = _load_main_module()
+        module = _load_main_module(monkeypatch)
         monkeypatch.setenv("KICK_ENABLE", "True")
         monkeypatch.setenv("MASTODON_ENABLE_POSTING", "True")
         monkeypatch.setenv("BLUESKY_ENABLE_POSTING", "True")
@@ -326,7 +454,7 @@ class TestMainStartupFailClosed:
         assert "Matrix" in caplog.text
 
     def test_disabled_platforms_do_not_trigger_fail_closed(self, monkeypatch):
-        module = _load_main_module()
+        module = _load_main_module(monkeypatch)
         monkeypatch.setenv("KICK_ENABLE", "True")
         monkeypatch.setenv("MASTODON_ENABLE_POSTING", "True")
 
@@ -598,3 +726,93 @@ class TestKickAuthenticationAndRefresh:
         )
         assert platform.is_live("streamer") == (False, None)
         assert platform.consecutive_errors == 0
+
+    def test_kick_authenticate_rejects_whitespace_doppler_token(self, monkeypatch):
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv("DOPPLER_TOKEN", "   ")
+
+        platform = KickPlatform()
+        assert platform.authenticate() is False
+        assert platform.enabled is False
+
+    def test_kick_authenticate_rejects_doppler_uppercase_placeholder_and_custom_prefix(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv("DOPPLER_TOKEN", REAL_DOPPLER)
+        monkeypatch.setenv("SECRETS_DOPPLER_KICK_SECRET_NAME", "kick_prod")
+        doppler_values = {"KICK_PROD_CLIENT_ID": "YOUR_KICK_CLIENT_ID"}
+        monkeypatch.setattr(
+            "stream_daemon.platforms.streaming.kick._doppler_project_values",
+            lambda: doppler_values,
+        )
+        monkeypatch.setattr(
+            "hypeman_social.config.secrets._doppler_project_values",
+            lambda: doppler_values,
+        )
+
+        platform = KickPlatform()
+        assert platform.authenticate() is False
+        assert platform.enabled is False
+
+    def test_kick_authenticated_fallback_does_not_call_check_public_twice_on_error(
+        self, monkeypatch
+    ):
+        platform = KickPlatform()
+        platform.enabled = True
+        platform.use_auth = True
+        platform.access_token = "valid-token"
+
+        public_calls = []
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            if "api.kick.com" in url:
+                return _make_response(503)
+            public_calls.append(url)
+            raise requests.ConnectionError("public endpoint timed out")
+
+        monkeypatch.setattr(requests, "get", fake_get)
+
+        assert platform.is_live("streamer") == (False, None)
+        assert len(public_calls) == 1
+        assert platform.consecutive_errors == 1
+
+    def test_kick_auth_errors_do_not_log_raw_exception_details(
+        self, monkeypatch, caplog
+    ):
+        secret_marker = "super_secret_kick_token_leak_check"
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv("KICK_CLIENT_ID", REAL)
+        monkeypatch.setenv("KICK_CLIENT_SECRET", REAL)
+
+        def raise_with_secret(*args, **kwargs):
+            raise requests.ConnectionError(f"failed with {secret_marker}")
+
+        monkeypatch.setattr(requests, "post", raise_with_secret)
+
+        platform = KickPlatform()
+        with caplog.at_level(logging.WARNING):
+            assert platform.authenticate() is False
+
+            platform.client_id = REAL
+            platform.client_secret = REAL
+            assert platform._refresh_access_token() is False
+
+            platform.enabled = True
+            platform.use_auth = True
+            platform.access_token = "tok"
+            monkeypatch.setattr(
+                requests,
+                "get",
+                lambda url, **kw: (
+                    (_ for _ in ()).throw(
+                        requests.ConnectionError(f"bearer {secret_marker}")
+                    )
+                    if "api.kick.com" in url
+                    else _make_response(200, {"data": None})
+                ),
+            )
+            assert platform.is_live("streamer") == (False, None)
+
+        assert secret_marker not in caplog.text
+        assert "ConnectionError" in caplog.text

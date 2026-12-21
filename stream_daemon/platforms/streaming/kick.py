@@ -22,6 +22,7 @@ from stream_daemon.config import (
     get_secret,
     is_placeholder,
 )
+from stream_daemon.config.secrets import raw_doppler_secret
 from stream_daemon.platforms.base import StreamingPlatform
 
 logger = logging.getLogger(__name__)
@@ -75,8 +76,8 @@ class KickPlatform(StreamingPlatform):
 
         try:
             access_token = self._request_oauth_token(self.client_id, self.client_secret)
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
-            logger.warning(f"⚠ Kick OAuth token refresh error ({type(e).__name__}): {e}")
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type is logged
+            logger.warning("⚠ Kick OAuth token refresh error (%s)", type(e).__name__)
             return False
 
         if not access_token:
@@ -94,11 +95,11 @@ class KickPlatform(StreamingPlatform):
 
         # Never mask a failed Doppler secret load with public API fallback.
         doppler_values = {}
-        doppler_token = os.getenv('DOPPLER_TOKEN', '').strip()
+        doppler_token = os.getenv('DOPPLER_TOKEN')
         if doppler_token:
             if is_placeholder(doppler_token):
                 logger.error(
-                    "✗ Kick authentication aborted: DOPPLER_TOKEN is a template placeholder"
+                    "✗ Kick authentication aborted: DOPPLER_TOKEN is empty or a template placeholder"
                 )
                 self.enabled = False
                 self.use_auth = False
@@ -118,8 +119,8 @@ class KickPlatform(StreamingPlatform):
         client_id = get_secret('Kick', 'client_id', **backend_env_names('Kick'))
         client_secret = get_secret('Kick', 'client_secret', **backend_env_names('Kick'))
 
-        raw_client_id = str(doppler_values.get('KICK_CLIENT_ID', '') or '').strip() or os.getenv('KICK_CLIENT_ID', '').strip()
-        raw_client_secret = str(doppler_values.get('KICK_CLIENT_SECRET', '') or '').strip() or os.getenv('KICK_CLIENT_SECRET', '').strip()
+        raw_client_id = raw_doppler_secret(doppler_values, 'Kick', 'client_id') or os.getenv('KICK_CLIENT_ID', '').strip()
+        raw_client_secret = raw_doppler_secret(doppler_values, 'Kick', 'client_secret') or os.getenv('KICK_CLIENT_SECRET', '').strip()
 
         # Refuse public API fallback if env contains template placeholders.
         if (client_id is None and raw_client_id and is_placeholder(raw_client_id)) or (
@@ -148,8 +149,8 @@ class KickPlatform(StreamingPlatform):
             self.client_secret = client_secret
             try:
                 access_token = self._request_oauth_token(client_id, client_secret)
-            except Exception as e:  # noqa: BLE001  # fail closed on startup auth error; error is logged
-                logger.error(f"✗ Kick authentication error ({type(e).__name__}): {e}")
+            except Exception as e:  # noqa: BLE001  # fail closed on startup auth error; only error type is logged
+                logger.error("✗ Kick authentication error (%s)", type(e).__name__)
                 self.enabled = False
                 self.use_auth = False
                 self.access_token = None
@@ -239,7 +240,7 @@ class KickPlatform(StreamingPlatform):
                 logger.error("   → Connection error: Check network connectivity to kick.com")
             elif 'cloudflare' in error_str.lower() or 'captcha' in error_str.lower():
                 logger.error("   → Cloudflare protection: May need OAuth authentication")
-                logger.error("   → Set KICK_ENABLE_AUTH=True and configure OAuth")
+                logger.error("   → Configure KICK_CLIENT_ID and KICK_CLIENT_SECRET for official OAuth API")
             else:
                 logger.error("   → Check Kick credentials and network configuration")
             
@@ -250,6 +251,7 @@ class KickPlatform(StreamingPlatform):
     
     def _check_authenticated(self, username: str) -> tuple[bool, dict | None]:
         """Check stream status using authenticated official Kick API."""
+        fallback_to_public = False
         try:
             # Use the /channels endpoint with slug parameter (works better than searching livestreams)
             channels_url = "https://api.kick.com/public/v1/channels"
@@ -273,64 +275,60 @@ class KickPlatform(StreamingPlatform):
                     response = _get_channels()
                 else:
                     logger.warning("⚠ Kick OAuth token refresh failed, falling back to public API")
-                    return self._check_public(username)
+                    fallback_to_public = True
 
-            if response.status_code != 200:
+            if not fallback_to_public and response.status_code != 200:
                 logger.warning(f"Kick channels API failed: {response.status_code}, falling back to public API")
-                return self._check_public(username)
-            
-            result = response.json()
-            channels = result.get('data', [])
-            
-            if not channels:
-                # Channel not found or offline (successful API response)
-                self.consecutive_errors = 0
-                return False, None
-            
-            channel = channels[0]
-            
-            # Check if livestream is active
-            stream = channel.get('stream', {})
-            is_live = stream.get('is_live', False)
-            
-            if not is_live:
-                self.consecutive_errors = 0
-                return False, None
-            
-            # Extract stream information
-            stream_title = channel.get('stream_title', 'Live Stream')
-            viewer_count = stream.get('viewer_count')
-            thumbnail_url = stream.get('thumbnail')
-            
-            category = channel.get('category', {})
-            game_name = category.get('name') if isinstance(category, dict) else None
-            
-            stream_data = {
-                'title': stream_title,
-                'viewer_count': int(viewer_count) if viewer_count is not None else None,
-                'thumbnail_url': thumbnail_url,
-                'game_name': game_name
-            }
-            
-            # Reset error counter on success
-            self.consecutive_errors = 0
-            return True, stream_data
+                fallback_to_public = True
 
-            
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
-            error_str = str(e)
-            error_type = type(e).__name__
-            logger.warning(f"Authenticated Kick check failed ({error_type}): {e}")
-            
-            # Provide specific guidance
-            if '401' in error_str or 'unauthorized' in error_str.lower():
-                logger.warning("   → OAuth token may be expired, falling back to public API")
-            elif '403' in error_str or 'forbidden' in error_str.lower():
-                logger.warning("   → API access forbidden, falling back to public API")
-            else:
-                logger.warning("   → Falling back to public API")
-            
+            if not fallback_to_public:
+                result = response.json()
+                channels = result.get('data', [])
+
+                if not channels:
+                    # Channel not found or offline (successful API response)
+                    self.consecutive_errors = 0
+                    return False, None
+
+                channel = channels[0]
+
+                # Check if livestream is active
+                stream = channel.get('stream', {})
+                is_live = stream.get('is_live', False)
+
+                if not is_live:
+                    self.consecutive_errors = 0
+                    return False, None
+
+                # Extract stream information
+                stream_title = channel.get('stream_title', 'Live Stream')
+                viewer_count = stream.get('viewer_count')
+                thumbnail_url = stream.get('thumbnail')
+
+                category = channel.get('category', {})
+                game_name = category.get('name') if isinstance(category, dict) else None
+
+                stream_data = {
+                    'title': stream_title,
+                    'viewer_count': int(viewer_count) if viewer_count is not None else None,
+                    'thumbnail_url': thumbnail_url,
+                    'game_name': game_name
+                }
+
+                # Reset error counter on success
+                self.consecutive_errors = 0
+                return True, stream_data
+
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type is logged
+            logger.warning(
+                "Authenticated Kick check failed (%s); falling back to public API",
+                type(e).__name__,
+            )
+            fallback_to_public = True
+
+        if fallback_to_public:
             return self._check_public(username)
+        return False, None
     
     def _check_public(self, username: str) -> tuple[bool, dict | None]:
         """Check stream status using public API (fallback)."""

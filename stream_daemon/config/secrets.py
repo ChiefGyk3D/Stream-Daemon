@@ -11,6 +11,7 @@ This module keeps the old import path working.
 """
 
 import logging
+import os
 import re
 
 from hypeman_social.config.secrets import get_secret as _library_get_secret
@@ -131,6 +132,28 @@ def backend_env_names(platform: str) -> dict[str, str]:
     }
 
 
+def raw_doppler_secret(doppler_values: dict, platform: str, key: str) -> str:
+    """Return the raw stripped Doppler value for PLATFORM.KEY, or empty string.
+
+    Mirrors hypeman-social's Doppler lookup (configured prefix first, then
+    direct unprefixed key) so callers can distinguish an upper-case YOUR_*
+    placeholder dropped by hypeman-social from a genuinely unset secret.
+    """
+    if not doppler_values:
+        return ''
+    doppler_env = backend_env_names(platform)['doppler_secret_env']
+    prefix = (os.getenv(doppler_env) or platform.lower()).upper()
+    prefixed_target = f'{prefix}_{key.upper()}'
+    direct_target = key.upper()
+    for dkey, dval in doppler_values.items():
+        if dkey.upper() == prefixed_target and dval is not None:
+            return str(dval).strip()
+    for dkey, dval in doppler_values.items():
+        if dkey.upper() == direct_target and dval is not None:
+            return str(dval).strip()
+    return ''
+
+
 __all__ = [
     'backend_env_names',
     'get_secret',
@@ -139,5 +162,6 @@ __all__ = [
     'load_secrets_from_aws',
     'load_secrets_from_doppler',
     'load_secrets_from_vault',
+    'raw_doppler_secret',
     'secret_env_name',
 ]
