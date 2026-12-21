@@ -232,7 +232,7 @@ class KickPlatform(StreamingPlatform):
             response = getattr(e, 'response', None)
             status_code = getattr(response, 'status_code', None)
 
-            if isinstance(status_code, int):
+            if isinstance(status_code, int) and not isinstance(status_code, bool):
                 logger.error(
                     "⚠ Error checking Kick/%s (%s, HTTP %d)",
                     username,

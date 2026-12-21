@@ -29,27 +29,31 @@ logger = logging.getLogger(__name__)
 _PLACEHOLDER_PREFIXES = (
     'your_', 'your-', 'changeme', 'xxx', 'placeholder', 'dp.st.your',
 )
-_PLACEHOLDER_WORDS = ('example', 'placeholder')
+_PLACEHOLDER_WORDS = ('example', 'placeholder', 'yourchannelhandle')
 
 
 def is_placeholder(value: str | None) -> bool:
     """True if VALUE is empty, unset, or an unedited template placeholder.
 
-    Matches (case-insensitive): empty or whitespace, a value starting with
-    your_, your-, changeme, xxx, placeholder or dp.st.your, the bare words
-    example or placeholder, <...>, and any URL or path segment starting with
-    your_ (the Discord webhook template).
+    Matches (case-insensitive): empty or whitespace (or bare '@'), a value
+    (optionally prefixed with '@') starting with your_, your-, changeme, xxx,
+    placeholder or dp.st.your, the bare words example, placeholder or
+    yourchannelhandle, <...>, and any URL or path segment starting with your_
+    (the Discord webhook template).
     """
     if value is None:
         return True
     text = str(value).strip().lower()
-    if not text or text in _PLACEHOLDER_WORDS:
+    if not text:
         return True
-    if text.startswith(_PLACEHOLDER_PREFIXES):
+    normalized = text.lstrip('@').strip()
+    if not normalized or normalized in _PLACEHOLDER_WORDS:
         return True
-    if text.startswith('<') and text.endswith('>'):
+    if normalized.startswith(_PLACEHOLDER_PREFIXES):
         return True
-    return any(seg.startswith('your_') for seg in re.split(r'[/:?&=]', text))
+    if normalized.startswith('<') and normalized.endswith('>'):
+        return True
+    return any(seg.startswith('your_') for seg in re.split(r'[/:?&=]', normalized))
 
 
 def secret_env_name(platform: str, key: str) -> str:

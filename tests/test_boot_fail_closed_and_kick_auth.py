@@ -425,14 +425,39 @@ class TestMainStartupFailClosed:
         assert exc.value.code == 1
         assert "YouTube" in caplog.text
 
+    @pytest.mark.parametrize(
+        "username",
+        [
+            "your_youtube_username",
+            "@your_youtube_username",
+            "@YourChannelHandle",
+            "YourChannelHandle",
+            "   ",
+            "@",
+        ],
+    )
     def test_placeholder_youtube_username_does_not_mark_youtube_expected(
-        self, monkeypatch
+        self, monkeypatch, username
     ):
         module = _load_main_module(monkeypatch)
-        monkeypatch.setenv("YOUTUBE_USERNAME", "your_youtube_username")
+        monkeypatch.setenv("YOUTUBE_USERNAME", username)
         monkeypatch.setenv("KICK_ENABLE", "True")
 
         assert module._is_streaming_platform_expected(YouTubePlatform()) is False
+
+    @pytest.mark.parametrize(
+        "username",
+        [
+            "@real_channel",
+            "@yourrealchannel",
+        ],
+    )
+    def test_real_youtube_username_marks_youtube_expected(self, monkeypatch, username):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("YOUTUBE_USERNAME", username)
+        monkeypatch.setenv("KICK_ENABLE", "True")
+
+        assert module._is_streaming_platform_expected(YouTubePlatform()) is True
 
     def test_explicit_false_disables_twitch_and_youtube_even_with_credentials(
         self, monkeypatch
@@ -947,7 +972,8 @@ class TestKickAuthenticationAndRefresh:
         assert platform.consecutive_errors == 1
         assert "RequestException" in caplog.text
         assert synthetic_secret not in caplog.text
-        assert "https://kick.com/api/v2" not in caplog.text
+        assert synthetic_url not in caplog.text
+        assert "/api/v2/channels/streamer/livestream" not in caplog.text
 
         caplog.clear()
 
@@ -968,7 +994,32 @@ class TestKickAuthenticationAndRefresh:
         assert "HTTPError" in caplog.text
         assert "HTTP 502" in caplog.text
         assert synthetic_secret not in caplog.text
-        assert "https://kick.com/api/v2" not in caplog.text
+        assert synthetic_url not in caplog.text
+        assert "/api/v2/channels/streamer/livestream" not in caplog.text
+
+    @pytest.mark.parametrize("bad_status", [True, False, "502"])
+    def test_kick_exception_non_int_or_bool_status_code_uses_fallback_log(
+        self, monkeypatch, caplog, bad_status
+    ):
+        platform = KickPlatform()
+        platform.enabled = True
+        platform.use_auth = False
+
+        bad_response = MagicMock()
+        bad_response.status_code = bad_status
+
+        def raise_http_error(*args, **kwargs):
+            raise requests.HTTPError("unexpected error", response=bad_response)
+
+        monkeypatch.setattr(requests, "get", raise_http_error)
+
+        with caplog.at_level(logging.ERROR):
+            assert platform.is_live("streamer") == (False, None)
+
+        assert platform.last_check_failed is True
+        assert platform.consecutive_errors == 1
+        assert "Error checking Kick/streamer (HTTPError)" in caplog.text
+        assert "HTTP " not in caplog.text
 
     def test_live_kick_stream_survives_consecutive_api_errors_without_false_offline(
         self, monkeypatch
