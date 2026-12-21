@@ -368,7 +368,7 @@ class TestTwitchTimeoutsAndRetries:
         sleeps: list[float] = []
         monkeypatch.setattr(net.time, "sleep", sleeps.append)
 
-        secret = "twitch-hang-secret-888"
+        secret = "YOUR_TWITCH_TEST_SECRET"
         monkeypatch.setattr(
             twitch_module,
             "get_secret",
@@ -505,24 +505,24 @@ class TestYouTubeTimeoutsRetriesAndMaxResults:
         [
             _FakeHttpError(
                 403,
-                "HttpError 403 https://youtube.googleapis.com/youtube/v3/channels?part=contentDetails&key=AIzaSySecretKey123456789012345 quotaExceeded",
+                "HttpError 403 https://youtube.googleapis.com/youtube/v3/channels?part=contentDetails&key=AIzaSyABC123XYZ789 quotaExceeded",
                 b'{"error":{"errors":[{"reason":"quotaExceeded"}]}}',
             ),
             _FakeHttpError(
                 403,
-                "HttpError 403 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSySecretKey123456789012345 forbidden",
+                "HttpError 403 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSyABC123XYZ789 forbidden",
             ),
             _FakeHttpError(
                 400,
-                "HttpError 400 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSySecretKey123456789012345 badRequest",
+                "HttpError 400 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSyABC123XYZ789 badRequest",
             ),
             _FakeHttpError(
                 401,
-                "HttpError 401 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSySecretKey123456789012345 unauthorized",
+                "HttpError 401 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSyABC123XYZ789 unauthorized",
             ),
             _FakeHttpError(
                 404,
-                "HttpError 404 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSySecretKey123456789012345 notFound",
+                "HttpError 404 https://youtube.googleapis.com/youtube/v3/channels?key=AIzaSyABC123XYZ789 notFound",
             ),
         ],
     )
@@ -557,7 +557,7 @@ class TestYouTubeTimeoutsRetriesAndMaxResults:
         assert data is None
         assert exec_calls == 1
         assert sleeps == []
-        assert "AIzaSySecretKey123456789012345" not in caplog.text
+        assert "AIzaSyABC123XYZ789" not in caplog.text
         assert "key=" not in caplog.text
 
     @pytest.mark.parametrize(
