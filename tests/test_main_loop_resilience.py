@@ -1,0 +1,560 @@
+"""Unit tests for main-loop SIGTERM handling, per-platform isolation, and backoff.
+
+Covers ChiefGyk3D/Stream-Daemon#346 (graceful SIGTERM/SIGINT shutdown with
+interruptible waits) and ChiefGyk3D/Stream-Daemon#347 (per-platform error
+isolation, bounded exponential backoff, and unhealthy exit on threshold).
+
+All tests are isolated: dotenv.load_dotenv is patched out, external platform
+clients are replaced with in-memory fakes, and zero real sleeps occur.
+"""
+
+import importlib.util
+import logging
+import os
+import signal
+import threading
+import time
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from hypeman_social.observability import HealthState
+
+ENV_VARS = [
+    "DOPPLER_TOKEN",
+    "SECRETS_MANAGER",
+    "HEALTH_PORT",
+    "CHECK_INTERVAL",
+    "POST_INTERVAL",
+    "MAX_CONSECUTIVE_ERRORS",
+    "MAX_BACKOFF",
+    "SETTINGS_CHECK_INTERVAL",
+    "SETTINGS_POST_INTERVAL",
+    "SETTINGS_MAX_CONSECUTIVE_ERRORS",
+    "SETTINGS_MAX_BACKOFF",
+    "MESSAGES_LIVE_THREADING_MODE",
+    "MESSAGES_END_THREADING_MODE",
+    "MESSAGES_POST_END_STREAM_MESSAGE",
+    "MESSAGES_USE_PLATFORM_SPECIFIC_MESSAGES",
+    "TWITCH_USERNAME",
+    "TWITCH_USERNAMES",
+    "YOUTUBE_USERNAME",
+    "YOUTUBE_USERNAMES",
+    "KICK_USERNAME",
+    "KICK_USERNAMES",
+]
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SECRETS_MANAGER", "none")
+
+
+def _load_main_module(monkeypatch):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **kw: False)
+    path = Path(__file__).parent.parent / "stream-daemon.py"
+    spec = importlib.util.spec_from_file_location("stream_daemon_main_resilience", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeStreamingPlatform:
+    def __init__(self, name: str, enabled: bool = True, is_live_fn=None):
+        self.name = name
+        self._enabled = enabled
+        self._is_live_fn = is_live_fn or (lambda _username: (False, None))
+
+    def authenticate(self) -> bool:
+        return self._enabled
+
+    def is_live(self, username: str):
+        return self._is_live_fn(username)
+
+
+class _FakeSocialPlatform:
+    def __init__(self, name: str, enabled: bool = True):
+        self.name = name
+        self._enabled = enabled
+
+    def authenticate(self) -> bool:
+        return self._enabled
+
+
+class _FakeAIGenerator:
+    def authenticate(self) -> bool:
+        return False
+
+    def status(self) -> dict:
+        return {"enabled": False}
+
+
+class _RecordingStopEvent:
+    """Test double for threading.Event that records wait timeouts without sleeping."""
+
+    def __init__(self, on_wait=None):
+        self._flag = False
+        self.waits: list[float | None] = []
+        self._on_wait = on_wait
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def set(self) -> None:
+        self._flag = True
+
+    def clear(self) -> None:
+        self._flag = False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waits.append(timeout)
+        if self._on_wait is not None:
+            self._on_wait(timeout, self)
+        return self._flag
+
+
+def _wire_main_harness(
+    monkeypatch,
+    module,
+    *,
+    twitch=None,
+    youtube=None,
+    kick=None,
+    usernames=None,
+    health_server=None,
+    health_state_cls=None,
+    post_fn=None,
+):
+    """Patch stream-daemon.py dependencies for deterministic unit testing."""
+    twitch_inst = twitch or _FakeStreamingPlatform("Twitch", enabled=True)
+    youtube_inst = youtube or _FakeStreamingPlatform("YouTube", enabled=False)
+    kick_inst = kick or _FakeStreamingPlatform("Kick", enabled=False)
+
+    usernames_map = (
+        usernames
+        if usernames is not None
+        else {
+            "Twitch": ["alice"],
+        }
+    )
+
+    created_health: list[HealthState] = []
+    base_health_cls = health_state_cls or HealthState
+
+    def _make_health(service_name: str):
+        inst = base_health_cls(service_name)
+        created_health.append(inst)
+        return inst
+
+    monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
+    monkeypatch.setattr(module, "TwitchPlatform", lambda: twitch_inst)
+    monkeypatch.setattr(module, "YouTubePlatform", lambda: youtube_inst)
+    monkeypatch.setattr(module, "KickPlatform", lambda: kick_inst)
+    monkeypatch.setattr(
+        module, "MastodonPlatform", lambda: _FakeSocialPlatform("Mastodon", True)
+    )
+    monkeypatch.setattr(
+        module, "BlueskyPlatform", lambda: _FakeSocialPlatform("Bluesky", False)
+    )
+    monkeypatch.setattr(
+        module, "DiscordPlatform", lambda: _FakeSocialPlatform("Discord", False)
+    )
+    monkeypatch.setattr(
+        module, "MatrixPlatform", lambda: _FakeSocialPlatform("Matrix", False)
+    )
+    monkeypatch.setattr(module, "AIMessageGenerator", _FakeAIGenerator)
+    monkeypatch.setattr(module, "HealthState", _make_health)
+    monkeypatch.setattr(
+        module,
+        "parse_sectioned_message_file",
+        lambda _path: {"DEFAULT": ["Going live!"]},
+    )
+    monkeypatch.setattr(
+        module,
+        "get_usernames",
+        lambda platform_name: list(usernames_map.get(platform_name, [])),
+    )
+
+    if health_server is not None:
+        monkeypatch.setenv("HEALTH_PORT", "9103")
+        monkeypatch.setattr(
+            module, "start_health_server", lambda _state, _port: health_server
+        )
+
+    if post_fn is not None:
+        monkeypatch.setattr(module, "post_to_social_async", post_fn)
+    else:
+        monkeypatch.setattr(
+            module,
+            "post_to_social_async",
+            lambda **_kwargs: {"Mastodon": "post-1"},
+        )
+
+    return created_health
+
+
+class TestBackoffCalculation:
+    """Bounded exponential backoff math."""
+
+    def test_backoff_doubles_and_caps(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        assert module.calculate_backoff_seconds(1, 300, 3600) == 300
+        assert module.calculate_backoff_seconds(2, 300, 3600) == 600
+        assert module.calculate_backoff_seconds(3, 300, 3600) == 1200
+        assert module.calculate_backoff_seconds(4, 300, 3600) == 2400
+        assert module.calculate_backoff_seconds(5, 300, 3600) == 3600
+        assert module.calculate_backoff_seconds(6, 300, 3600) == 3600
+        assert module.calculate_backoff_seconds(1000, 300, 3600) == 3600
+
+    def test_backoff_non_positive_inputs_return_zero(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        assert module.calculate_backoff_seconds(0, 300, 3600) == 0
+        assert module.calculate_backoff_seconds(-2, 300, 3600) == 0
+        assert module.calculate_backoff_seconds(1, 0, 3600) == 0
+        assert module.calculate_backoff_seconds(1, 300, 0) == 0
+
+
+class TestGracefulShutdown:
+    """SIGTERM/SIGINT handling, interruptible waits, and clean teardown."""
+
+    def test_sigterm_wakes_in_progress_wait_and_exits_zero(self, monkeypatch, caplog):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "60")
+
+        health_server = MagicMock()
+        _wire_main_harness(monkeypatch, module, health_server=health_server)
+
+        real_event = threading.Event()
+        wait_entered = threading.Event()
+        observed_timeouts: list[float | None] = []
+
+        class _SignalWaitEvent:
+            def is_set(self) -> bool:
+                return real_event.is_set()
+
+            def set(self) -> None:
+                real_event.set()
+
+            def wait(self, timeout: float | None = None) -> bool:
+                observed_timeouts.append(timeout)
+                wait_entered.set()
+                return real_event.wait(timeout=timeout)
+
+        stop_event = _SignalWaitEvent()
+        prior_sigterm = signal.getsignal(signal.SIGTERM)
+        prior_sigint = signal.getsignal(signal.SIGINT)
+
+        def _send_sigterm_once_waiting():
+            if wait_entered.wait(timeout=2.0):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        sender = threading.Thread(target=_send_sigterm_once_waiting, daemon=True)
+        sender.start()
+
+        started = time.monotonic()
+        with caplog.at_level(logging.INFO), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+        elapsed = time.monotonic() - started
+        sender.join(timeout=2.0)
+
+        assert exc.value.code == 0
+        assert stop_event.is_set() is True
+        assert observed_timeouts == [3600]
+        assert elapsed < 2.0
+        assert "SIGTERM" in caplog.text
+        assert "stopped cleanly" in caplog.text
+        health_server.shutdown.assert_called_once()
+        health_server.server_close.assert_called_once()
+        assert signal.getsignal(signal.SIGTERM) == prior_sigterm
+        assert signal.getsignal(signal.SIGINT) == prior_sigint
+
+    def test_register_signal_handlers_is_safe_off_main_thread(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        result: dict[str, object] = {}
+
+        def _worker():
+            result["handlers"] = module.register_signal_handlers(threading.Event())
+
+        worker = threading.Thread(target=_worker)
+        worker.start()
+        worker.join(timeout=2.0)
+
+        assert result["handlers"] == {}
+
+    def test_sigterm_during_post_completes_current_post_and_skips_next(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "5")
+        monkeypatch.setenv("MESSAGES_LIVE_THREADING_MODE", "separate")
+
+        stream_data = {
+            "title": "Live!",
+            "viewer_count": 42,
+            "url": "https://example.test",
+        }
+        twitch = _FakeStreamingPlatform(
+            "Twitch", enabled=True, is_live_fn=lambda _u: (True, stream_data)
+        )
+        youtube = _FakeStreamingPlatform(
+            "YouTube", enabled=True, is_live_fn=lambda _u: (True, stream_data)
+        )
+
+        stop_event = _RecordingStopEvent()
+        posted_platforms: list[str] = []
+
+        def _post_and_request_stop(**kwargs):
+            posted_platforms.append(kwargs["platform_name"])
+            # Simulate SIGTERM arriving mid-post: current post finishes returning ID,
+            # then daemon stops cleanly before starting the second platform's post.
+            stop_event.set()
+            return {"Mastodon": "post-live-1"}
+
+        _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            youtube=youtube,
+            usernames={"Twitch": ["alice"], "YouTube": ["bob"]},
+            post_fn=_post_and_request_stop,
+        )
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        # Cycle 1 debounces (wait 300s), cycle 2 triggers live posting for Twitch,
+        # which completes and sets stop_event so YouTube post and 4s burst wait never run.
+        assert posted_platforms == ["Twitch"]
+        assert stop_event.waits == [300]
+
+    def test_keyboard_interrupt_exits_zero_and_stops_health_server(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        health_server = MagicMock()
+
+        def _interrupt(_username):
+            raise KeyboardInterrupt
+
+        twitch = _FakeStreamingPlatform("Twitch", enabled=True, is_live_fn=_interrupt)
+        _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            health_server=health_server,
+        )
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=_RecordingStopEvent())
+
+        assert exc.value.code == 0
+        health_server.shutdown.assert_called_once()
+        health_server.server_close.assert_called_once()
+
+
+class TestPerPlatformIsolation:
+    """An exception in one platform check must not abort remaining platforms."""
+
+    def test_failing_platform_isolated_from_remaining_platforms(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "5")
+
+        checked: list[tuple[str, str]] = []
+        secret_leak = "super_secret_token_DO_NOT_LOG_98765"
+
+        def _twitch_boom(username):
+            checked.append(("Twitch", username))
+            raise RuntimeError(f"API failed with {secret_leak}")
+
+        def _youtube_ok(username):
+            checked.append(("YouTube", username))
+            return False, None
+
+        def _kick_ok(username):
+            checked.append(("Kick", username))
+            return False, None
+
+        twitch = _FakeStreamingPlatform("Twitch", enabled=True, is_live_fn=_twitch_boom)
+        youtube = _FakeStreamingPlatform(
+            "YouTube", enabled=True, is_live_fn=_youtube_ok
+        )
+        kick = _FakeStreamingPlatform("Kick", enabled=True, is_live_fn=_kick_ok)
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            youtube=youtube,
+            kick=kick,
+            usernames={"Twitch": ["alice"], "YouTube": ["bob"], "Kick": ["carol"]},
+        )
+
+        stop_event = _RecordingStopEvent(on_wait=lambda _t, ev: ev.set())
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert checked == [
+            ("Twitch", "alice"),
+            ("YouTube", "bob"),
+            ("Kick", "carol"),
+        ]
+        assert "Twitch/alice" in caplog.text
+        assert "RuntimeError" in caplog.text
+        assert secret_leak not in caplog.text
+
+        health = created_health[0]
+        assert health.is_healthy() is True
+        snap = health.snapshot()
+        assert snap["components"]["loop"]["healthy"] is True
+        assert snap["events"]["last_platform_error"]["detail"] == {
+            "platform": "Twitch",
+            "error": "RuntimeError",
+        }
+        assert secret_leak not in str(snap)
+
+
+class TestLoopBackoffAndUnhealthyExit:
+    """Consecutive outer-loop errors apply exponential backoff, reset, and exit 1."""
+
+    def test_consecutive_errors_backoff_then_mark_unhealthy_and_exit_one(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "4")
+        monkeypatch.setenv("SETTINGS_MAX_BACKOFF", "150")
+
+        secret_leak = "loop_secret_token_DO_NOT_LOG_54321"
+        health_server = MagicMock()
+
+        class _FailingCheckHealthState(HealthState):
+            def record_event(self, name, detail=None):
+                if name == "last_check":
+                    raise RuntimeError(f"unexpected failure {secret_leak}")
+                return super().record_event(name, detail)
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            health_server=health_server,
+            health_state_cls=_FailingCheckHealthState,
+        )
+        stop_event = _RecordingStopEvent()
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 1
+        # 4 errors: waits after error 1 (60s), error 2 (120s), error 3 (capped 150s),
+        # then error 4 hits threshold and exits 1 without another wait.
+        assert stop_event.waits == [60, 120, 150]
+        assert "RuntimeError" in caplog.text
+        assert secret_leak not in caplog.text
+
+        health = created_health[0]
+        assert health.is_healthy() is False
+        snap = health.snapshot()
+        assert snap["components"]["loop"]["healthy"] is False
+        assert snap["events"]["last_error"]["detail"] == "RuntimeError"
+        assert secret_leak not in str(snap)
+
+        health_server.shutdown.assert_called_once()
+        health_server.server_close.assert_called_once()
+
+    def test_clean_cycle_resets_consecutive_errors_and_backoff(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "3")
+        monkeypatch.setenv("SETTINGS_MAX_BACKOFF", "3600")
+
+        # Pattern of outer-loop iterations:
+        # 1: fail (backoff 60)
+        # 2: fail (backoff 120)
+        # 3: succeed (resets consecutive_loop_errors=0, loop healthy, sleep 60)
+        # 4: fail (backoff 60 again, proving reset worked!)
+        # 5: fail (backoff 120)
+        # 6: fail (hits threshold 3 -> unhealthy + exit 1)
+        iteration_outcomes = iter([False, False, True, False, False, False])
+        loop_health_updates: list[bool] = []
+
+        class _FlakyCheckHealthState(HealthState):
+            def record_event(self, name, detail=None):
+                if name == "last_check" and not next(iteration_outcomes):
+                    raise ValueError("transient outer loop failure")
+                return super().record_event(name, detail)
+
+            def set_component(self, name, healthy, detail=None):
+                if name == "loop":
+                    loop_health_updates.append(healthy)
+                return super().set_component(name, healthy, detail)
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            health_state_cls=_FlakyCheckHealthState,
+        )
+        stop_event = _RecordingStopEvent()
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 1
+        assert stop_event.waits == [60, 120, 60, 60, 120]
+        # Initial True at startup, True on clean iteration 3, False on threshold exit
+        assert loop_health_updates == [True, True, False]
+        assert created_health[0].is_healthy() is False
+
+    def test_max_consecutive_errors_bounded_at_least_one(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "0")
+
+        class _AlwaysFailHealthState(HealthState):
+            def record_event(self, name, detail=None):
+                if name == "last_check":
+                    raise RuntimeError("boom")
+                return super().record_event(name, detail)
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            health_state_cls=_AlwaysFailHealthState,
+        )
+        stop_event = _RecordingStopEvent()
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 1
+        assert stop_event.waits == []
+        assert created_health[0].is_healthy() is False
+
+    def test_sigterm_during_backoff_wait_exits_zero(self, monkeypatch):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "5")
+
+        class _FailOnceHealthState(HealthState):
+            def record_event(self, name, detail=None):
+                if name == "last_check":
+                    raise RuntimeError("transient")
+                return super().record_event(name, detail)
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            health_state_cls=_FailOnceHealthState,
+        )
+        stop_event = _RecordingStopEvent(on_wait=lambda _t, ev: ev.set())
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert stop_event.waits == [60]
+        assert created_health[0].is_healthy() is True
