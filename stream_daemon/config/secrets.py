@@ -11,6 +11,7 @@ This module keeps the old import path working.
 """
 
 import logging
+import os
 import re
 
 from hypeman_social.config.secrets import get_secret as _library_get_secret
@@ -28,27 +29,31 @@ logger = logging.getLogger(__name__)
 _PLACEHOLDER_PREFIXES = (
     'your_', 'your-', 'changeme', 'xxx', 'placeholder', 'dp.st.your',
 )
-_PLACEHOLDER_WORDS = ('example', 'placeholder')
+_PLACEHOLDER_WORDS = ('example', 'placeholder', 'yourchannelhandle')
 
 
 def is_placeholder(value: str | None) -> bool:
     """True if VALUE is empty, unset, or an unedited template placeholder.
 
-    Matches (case-insensitive): empty or whitespace, a value starting with
-    your_, your-, changeme, xxx, placeholder or dp.st.your, the bare words
-    example or placeholder, <...>, and any URL or path segment starting with
-    your_ (the Discord webhook template).
+    Matches (case-insensitive): empty or whitespace (or bare '@'), a value
+    (optionally prefixed with '@') starting with your_, your-, changeme, xxx,
+    placeholder or dp.st.your, the bare words example, placeholder or
+    yourchannelhandle, <...>, and any URL or path segment starting with your_
+    (the Discord webhook template).
     """
     if value is None:
         return True
     text = str(value).strip().lower()
-    if not text or text in _PLACEHOLDER_WORDS:
+    if not text:
         return True
-    if text.startswith(_PLACEHOLDER_PREFIXES):
+    normalized = text.lstrip('@').strip()
+    if not normalized or normalized in _PLACEHOLDER_WORDS:
         return True
-    if text.startswith('<') and text.endswith('>'):
+    if normalized.startswith(_PLACEHOLDER_PREFIXES):
         return True
-    return any(seg.startswith('your_') for seg in re.split(r'[/:?&=]', text))
+    if normalized.startswith('<') and normalized.endswith('>'):
+        return True
+    return any(seg.startswith('your_') for seg in re.split(r'[/:?&=]', normalized))
 
 
 def secret_env_name(platform: str, key: str) -> str:
@@ -131,6 +136,28 @@ def backend_env_names(platform: str) -> dict[str, str]:
     }
 
 
+def raw_doppler_secret(doppler_values: dict, platform: str, key: str) -> str:
+    """Return the raw stripped Doppler value for PLATFORM.KEY, or empty string.
+
+    Mirrors hypeman-social's Doppler lookup (configured prefix first, then
+    direct unprefixed key) so callers can distinguish an upper-case YOUR_*
+    placeholder dropped by hypeman-social from a genuinely unset secret.
+    """
+    if not doppler_values:
+        return ''
+    doppler_env = backend_env_names(platform)['doppler_secret_env']
+    prefix = (os.getenv(doppler_env) or platform.lower()).upper()
+    prefixed_target = f'{prefix}_{key.upper()}'
+    direct_target = key.upper()
+    for dkey, dval in doppler_values.items():
+        if dkey.upper() == prefixed_target and dval is not None:
+            return str(dval).strip()
+    for dkey, dval in doppler_values.items():
+        if dkey.upper() == direct_target and dval is not None:
+            return str(dval).strip()
+    return ''
+
+
 __all__ = [
     'backend_env_names',
     'get_secret',
@@ -139,5 +166,6 @@ __all__ = [
     'load_secrets_from_aws',
     'load_secrets_from_doppler',
     'load_secrets_from_vault',
+    'raw_doppler_secret',
     'secret_env_name',
 ]
