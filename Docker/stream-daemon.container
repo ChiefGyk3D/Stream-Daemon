@@ -1,6 +1,6 @@
 # Rootless Podman Quadlet unit for Stream Daemon
 #
-# Install steps:
+# Install steps (run from the repository root):
 #   1. Create your environment file with credentials:
 #        mkdir -p ~/.config/stream-daemon
 #        cp .env.example ~/.config/stream-daemon/stream-daemon.env
@@ -8,8 +8,10 @@
 #   2. Copy this unit into the user Quadlet directory:
 #        mkdir -p ~/.config/containers/systemd
 #        cp Docker/stream-daemon.container ~/.config/containers/systemd/stream-daemon.container
-#   3. Reload the user systemd daemon (Quadlet automatically generates and
-#      enables stream-daemon.service from the [Install] section) and start it:
+#   3. Reload the user systemd daemon and start the generated service
+#      (Quadlet's generator applies [Install] during daemon-reload and creates
+#      the default.target.wants symlink automatically; do not run
+#      `systemctl --user enable`, which fails on generated transient units):
 #        systemctl --user daemon-reload
 #        systemctl --user start stream-daemon.service
 #   4. Enable linger so the service starts at boot without an interactive login:

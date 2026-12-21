@@ -259,11 +259,12 @@ Stream Daemon ships with a Podman-compatible Compose file (`Docker/docker-compos
 
 #### Podman Compose
 
+Run from the repository root:
+
 ```bash
-cd Docker
-cp docker-compose.example.yml docker-compose.yml
-# Edit docker-compose.yml with your credentials and image choice
-podman compose up -d
+cp Docker/docker-compose.example.yml Docker/docker-compose.yml
+# Edit Docker/docker-compose.yml with your credentials and image choice
+podman compose -f Docker/docker-compose.yml up -d
 ```
 
 Notes for rootless Podman Compose:
@@ -273,6 +274,8 @@ Notes for rootless Podman Compose:
 - If you mount writable host paths, uncomment `userns_mode: "keep-id:uid=1000,gid=1000"` so container UID/GID 1000 maps to your host user. On SELinux hosts, append `:ro,Z` to custom local file mounts (never relabel `/etc/localtime`).
 
 #### Rootless Podman Quadlet (systemd user service)
+
+Run these commands from the repository root (if you are in the `Docker/` directory, run `cd ..` first):
 
 1. **Create a restricted environment file:**
    ```bash
@@ -290,7 +293,9 @@ Notes for rootless Podman Compose:
 
 3. **Reload systemd and start the service:**
    ```bash
-   # Quadlet generates and enables stream-daemon.service automatically from [Install]
+   # Quadlet's systemd generator applies [Install] during daemon-reload
+   # (creating the default.target.wants symlink automatically). Do not run
+   # `systemctl --user enable`, which fails on generated transient units.
    systemctl --user daemon-reload
    systemctl --user start stream-daemon.service
    ```
