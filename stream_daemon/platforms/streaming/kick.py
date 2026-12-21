@@ -78,7 +78,8 @@ class KickPlatform(StreamingPlatform):
         try:
             access_token = self._request_oauth_token(self.client_id, self.client_secret)
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type is logged
-            logger.warning("⚠ Kick OAuth token refresh error (%s)", type(e).__name__)
+            exc_name = type(e).__name__
+            logger.warning("⚠ Kick OAuth refresh failed (%s)", exc_name)
             return False
 
         if not access_token:

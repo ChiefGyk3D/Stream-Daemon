@@ -14,6 +14,7 @@ import importlib.util
 import logging
 from pathlib import Path
 from unittest.mock import MagicMock
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -695,7 +696,7 @@ class TestKickAuthenticationAndRefresh:
 
         def fake_get(url, headers=None, params=None, timeout=None):
             get_urls.append(url)
-            if "api.kick.com" in url:
+            if urlparse(url).hostname == "api.kick.com":
                 return _make_response(401)
             raise AssertionError("public API must not be called in OAuth mode")
 
@@ -803,7 +804,7 @@ class TestKickAuthenticationAndRefresh:
         public_called = []
 
         def fake_get(url, headers=None, params=None, timeout=None):
-            if "api.kick.com" in url:
+            if urlparse(url).hostname == "api.kick.com":
                 return _make_response(401)
             public_called.append(url)
             return _make_response(200, {"data": None})
@@ -826,7 +827,7 @@ class TestKickAuthenticationAndRefresh:
         public_calls = []
 
         def fake_get(url, headers=None, params=None, timeout=None):
-            if "api.kick.com" in url:
+            if urlparse(url).hostname == "api.kick.com":
                 auth_calls.append(url)
                 return _make_response(503)
             public_calls.append(url)
@@ -871,7 +872,7 @@ class TestKickAuthenticationAndRefresh:
             public_calls = []
 
             def fake_get(url, **kw):
-                if "api.kick.com" in url:
+                if urlparse(url).hostname == "api.kick.com":
                     raise requests.ConnectionError(f"bearer {secret_marker}")
                 public_calls.append(url)
                 return _make_response(200, {"data": None})
