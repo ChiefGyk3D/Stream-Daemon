@@ -592,6 +592,116 @@ class TestPerPlatformIsolation:
         assert snap["components"]["YouTube"]["healthy"] is True
         assert snap["components"]["loop"]["healthy"] is True
 
+    def test_two_streams_same_platform_bad_stream_marks_platform_unhealthy(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "3")
+
+        # bad_stream fails cycles 1-4, then recovers on cycle 5.
+        # good_stream succeeds every cycle (listed AFTER bad_stream too,
+        # proving good_stream succeeding does not clear Twitch's unhealthy flag).
+        bad_stream_outcomes = iter([False, False, False, False, True])
+        good_stream_checks: list[int] = []
+        health_history: list[bool] = []
+        created_health: list[HealthState] = []
+
+        def _twitch_check(username):
+            if username == "bad_stream":
+                if not next(bad_stream_outcomes):
+                    raise RuntimeError("bad_stream failing")
+                return False, None
+            good_stream_checks.append(1)
+            return False, None
+
+        twitch = _FakeStreamingPlatform(
+            "Twitch", enabled=True, is_live_fn=_twitch_check
+        )
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            usernames={"Twitch": ["bad_stream", "good_stream"]},
+        )
+
+        def _on_wait(_timeout, ev):
+            health_history.append(created_health[0].is_healthy())
+            if len(health_history) >= 5:
+                ev.set()
+
+        stop_event = _RecordingStopEvent(on_wait=_on_wait)
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert len(good_stream_checks) == 5
+        # Cycles 1-2 healthy (<3), cycles 3-4 unhealthy despite good_stream succeeding,
+        # cycle 5 recovers to healthy once bad_stream succeeds.
+        assert health_history == [True, True, False, False, True]
+
+    def test_discord_embed_update_error_does_not_mark_streaming_platform_unhealthy(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_POST_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "2")
+
+        secret_leak = "discord_webhook_secret_DO_NOT_LOG_77777"
+        discord_attempts: list[int] = []
+        stream_data = {
+            "title": "Live Stream",
+            "viewer_count": 50,
+            "url": "https://example.test/live",
+        }
+
+        class _FailingDiscordPlatform(module.DiscordPlatform):
+            def __init__(self):
+                self.name = "Discord"
+
+            def authenticate(self) -> bool:
+                return True
+
+            def update_stream(self, _platform_name, _stream_data, _url):
+                discord_attempts.append(1)
+                raise RuntimeError(f"discord failure {secret_leak}")
+
+        twitch = _FakeStreamingPlatform(
+            "Twitch", enabled=True, is_live_fn=lambda _u: (True, stream_data)
+        )
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            usernames={"Twitch": ["alice"]},
+        )
+        monkeypatch.setattr(module, "DiscordPlatform", _FailingDiscordPlatform)
+
+        cycles = {"count": 0}
+
+        def _on_wait(_timeout, ev):
+            cycles["count"] += 1
+            # Cycles 1-2 debounce to LIVE; cycles 3-5 exercise Discord update_stream() 3 times (> max_consecutive_errors=2).
+            if cycles["count"] >= 5:
+                ev.set()
+
+        stop_event = _RecordingStopEvent(on_wait=_on_wait)
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert len(discord_attempts) == 3
+        assert "RuntimeError" in caplog.text
+        assert secret_leak not in caplog.text
+        health = created_health[0]
+        assert health.is_healthy() is True
+        snap = health.snapshot()
+        assert snap["components"]["Twitch"]["healthy"] is True
+        assert snap["components"]["loop"]["healthy"] is True
+
 
 class TestLoopBackoffAndUnhealthyExit:
     """Consecutive outer-loop errors apply exponential backoff, reset, and exit 1."""

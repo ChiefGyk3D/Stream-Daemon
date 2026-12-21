@@ -429,6 +429,15 @@ def main(stop_event: threading.Event | None = None):
                         # Update status and check if state changed
                         state_changed = status.update(is_live, stream_data)
 
+                        stream_consecutive_errors[status_key] = 0
+                        platform_still_unhealthy = any(
+                            err_count >= max_consecutive_errors
+                            for key, err_count in stream_consecutive_errors.items()
+                            if stream_statuses[key].platform_name == platform.name
+                        )
+                        if not platform_still_unhealthy:
+                            health.set_component(platform.name, True)
+
                         if state_changed:
                             if status.state == StreamState.LIVE:
                                 platforms_went_live.append(status)
@@ -442,19 +451,26 @@ def main(stop_event: threading.Event | None = None):
 
                                 # Update Discord embeds with fresh stream data (viewer count, thumbnail)
                                 for social in enabled_social:
-                                    if isinstance(social, DiscordPlatform) and status.stream_data and social.update_stream(status.platform_name, status.stream_data, status.url):
-                                        logger.info(f"  ✓ Updated Discord embed for {status.platform_name}/{status.username} (viewers: {status.stream_data.get('viewer_count', 'N/A')})")
+                                    if isinstance(social, DiscordPlatform) and status.stream_data:
+                                        try:
+                                            if social.update_stream(
+                                                status.platform_name,
+                                                status.stream_data,
+                                                status.url,
+                                            ):
+                                                logger.info(
+                                                    f"  ✓ Updated Discord embed for {status.platform_name}/{status.username} "
+                                                    f"(viewers: {status.stream_data.get('viewer_count', 'N/A')})"
+                                                )
+                                        except Exception as discord_exc:  # noqa: BLE001  # isolate Discord embed update failures
+                                            logger.error(
+                                                "✗ Error updating Discord embed for %s/%s: %s",
+                                                status.platform_name,
+                                                status.username,
+                                                type(discord_exc).__name__,
+                                            )
                             else:
                                 logger.debug(f"  {status.platform_name}/{status.username}: Still offline ({status.consecutive_offline_checks} checks)")
-
-                        stream_consecutive_errors[status_key] = 0
-                        platform_still_unhealthy = any(
-                            err_count >= max_consecutive_errors
-                            for key, err_count in stream_consecutive_errors.items()
-                            if stream_statuses[key].platform_name == platform.name
-                        )
-                        if not platform_still_unhealthy:
-                            health.set_component(platform.name, True)
                     except Exception as exc:  # noqa: BLE001  # isolate per-platform check failures
                         failed_streams += 1
                         stream_consecutive_errors[status_key] = (
