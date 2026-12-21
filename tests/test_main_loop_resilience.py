@@ -99,6 +99,17 @@ class _FakeSocialPlatform:
         return self._enabled
 
 
+def _make_fake_social_class(name: str, enabled: bool) -> type[_FakeSocialPlatform]:
+    """Return a real subclass so isinstance(..., DiscordPlatform) checks work."""
+
+    class _FakeSocial(_FakeSocialPlatform):
+        def __init__(self):
+            super().__init__(name, enabled)
+
+    _FakeSocial.__name__ = f"_Fake{name}Platform"
+    return _FakeSocial
+
+
 class _FakeAIGenerator:
     def authenticate(self) -> bool:
         return False
@@ -169,16 +180,16 @@ def _wire_main_harness(
     monkeypatch.setattr(module, "YouTubePlatform", lambda: youtube_inst)
     monkeypatch.setattr(module, "KickPlatform", lambda: kick_inst)
     monkeypatch.setattr(
-        module, "MastodonPlatform", lambda: _FakeSocialPlatform("Mastodon", True)
+        module, "MastodonPlatform", _make_fake_social_class("Mastodon", True)
     )
     monkeypatch.setattr(
-        module, "BlueskyPlatform", lambda: _FakeSocialPlatform("Bluesky", False)
+        module, "BlueskyPlatform", _make_fake_social_class("Bluesky", False)
     )
     monkeypatch.setattr(
-        module, "DiscordPlatform", lambda: _FakeSocialPlatform("Discord", False)
+        module, "DiscordPlatform", _make_fake_social_class("Discord", False)
     )
     monkeypatch.setattr(
-        module, "MatrixPlatform", lambda: _FakeSocialPlatform("Matrix", False)
+        module, "MatrixPlatform", _make_fake_social_class("Matrix", False)
     )
     monkeypatch.setattr(module, "AIMessageGenerator", _FakeAIGenerator)
     monkeypatch.setattr(module, "HealthState", _make_health)
