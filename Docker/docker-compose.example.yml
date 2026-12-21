@@ -1,6 +1,4 @@
-version: '3.8'
-
-# Docker Compose configuration for Stream Daemon
+# Compose configuration for Stream Daemon (Docker Compose and Podman Compose)
 # Because running a Python script wasn't complicated enough.
 # We need containers, orchestration, health checks, and restart policies.
 # To announce Twitch streams. This is perfectly reasonable.
@@ -10,8 +8,12 @@ services:
     build:
       context: ..
       dockerfile: Docker/Dockerfile
-    container_name: stream-daemon
+    # Optional (single-instance Docker only; omit for Podman Compose or scaled runs):
+    # container_name: stream-daemon
     restart: unless-stopped  # It'll keep trying. Like your hopes and dreams.
+    # Rootless Podman: uncomment if mounting writable host paths so container
+    # UID/GID 1000 maps to your host user instead of a subuid.
+    # userns_mode: "keep-id:uid=1000,gid=1000"
     
     # Uncomment to use a pre-built image instead of building
     # image: ghcr.io/chiefgyk3d/stream-daemon:latest
@@ -85,6 +87,12 @@ services:
       MESSAGES_POST_END_STREAM_MESSAGE: "True"
       
       # ===========================================
+      # RUNTIME & HEALTH CHECK
+      # ===========================================
+      TZ: "UTC"
+      HEALTH_PORT: "8080"
+
+      # ===========================================
       # TIMING SETTINGS
       # Uses values from .env file or falls back to defaults
       # ===========================================
@@ -109,21 +117,30 @@ services:
       # SECRETS_VAULT_MASTODON_SECRET_PATH: "secret/mastodon"
       # SECRETS_VAULT_BLUESKY_SECRET_PATH: "secret/bluesky"
     
-    # Mount timezone and custom message files
-    volumes:
-      # Sync container time with host system timezone
-      - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
-      # Optional: Mount custom message files
-      # - ./custom_messages.txt:/app/messages.txt:ro
-      # - ./custom_end_messages.txt:/app/end_messages.txt:ro
+    # Optional: Mount custom message files or host localtime.
+    # Prefer TZ in environment over bind-mounting /etc/timezone (which does not
+    # exist on minimal or non-Debian hosts under Podman).
+    # On SELinux hosts running rootless Podman, append :ro,Z for custom local
+    # files (do not relabel /etc/localtime).
+    # volumes:
+    #   - /etc/localtime:/etc/localtime:ro
+    #   - ./custom_messages.txt:/app/messages.txt:ro
+    #   - ./custom_end_messages.txt:/app/end_messages.txt:ro
     
     # Optional: Logging configuration
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
+    # Omitted by default so Docker uses the host default (works on Docker Desktop,
+    # WSL2, Alpine, and Linux) and Podman uses its native journald default.
+    #
+    # Podman / systemd Linux hosts (journald, no max-file option):
+    # logging:
+    #   driver: "journald"
+    #
+    # Docker-only alternative (Podman does not support json-file max-file rotation):
+    # logging:
+    #   driver: "json-file"
+    #   options:
+    #     max-size: "10m"
+    #     max-file: "3"
     
     # Optional: Resource limits
     # deploy:
@@ -135,13 +152,13 @@ services:
     #       cpus: '0.25'
     #       memory: 256M
     
-    # Optional: Health check
-    # healthcheck:
-    #   test: ["CMD", "python", "-c", "print('healthy')"]
-    #   interval: 30s
-    #   timeout: 10s
-    #   retries: 3
-    #   start_period: 10s
+    # Health check probing the daemon's loopback /healthz endpoint
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request;port=os.getenv('HEALTH_PORT') or '8080';urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
 # Optional: Use networks for multi-container setups
 # networks:
