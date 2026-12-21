@@ -225,36 +225,46 @@ class KickPlatform(StreamingPlatform):
                 return self._check_authenticated(username)
             # Fall back to public scraping API when explicitly unauthenticated
             return self._check_public(username)
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; only error type/status is logged
             self.last_check_failed = True
             self.consecutive_errors += 1
-            error_str = str(e)
             error_type = type(e).__name__
-            
-            logger.error(f"⚠ Error checking Kick/{username} ({error_type}): {e}")
-            logger.error(f"   Consecutive errors: {self.consecutive_errors}/{self.max_consecutive_errors}")
-            
-            # Provide specific guidance based on error type
-            if '401' in error_str or 'unauthorized' in error_str.lower():
+            response = getattr(e, 'response', None)
+            status_code = getattr(response, 'status_code', None)
+
+            if isinstance(status_code, int):
+                logger.error(
+                    "⚠ Error checking Kick/%s (%s, HTTP %d)",
+                    username,
+                    error_type,
+                    status_code,
+                )
+            else:
+                logger.error("⚠ Error checking Kick/%s (%s)", username, error_type)
+            logger.error(
+                "   Consecutive errors: %d/%d",
+                self.consecutive_errors,
+                self.max_consecutive_errors,
+            )
+
+            # Provide specific guidance based on structured exception type/status
+            if status_code == 401:
                 logger.error("   → 401 Unauthorized: OAuth token invalid or expired")
                 logger.error("   → Re-authenticate or check KICK_CLIENT_ID/CLIENT_SECRET")
-            elif '403' in error_str or 'forbidden' in error_str.lower():
-                logger.error("   → 403 Forbidden: Check OAuth permissions")
-            elif '404' in error_str or 'not found' in error_str.lower():
-                logger.error(f"   → 404 Not Found: Channel '{username}' may not exist")
-            elif 'timeout' in error_str.lower() or 'timed out' in error_str.lower():
+            elif status_code == 403:
+                logger.error("   → 403 Forbidden: Check OAuth permissions or Cloudflare protection")
+            elif status_code == 404:
+                logger.error("   → 404 Not Found: Channel '%s' may not exist", username)
+            elif isinstance(e, requests.Timeout):
                 logger.error("   → Network timeout: Check internet connection and firewall settings")
-            elif 'connection' in error_str.lower():
+            elif isinstance(e, requests.ConnectionError):
                 logger.error("   → Connection error: Check network connectivity to kick.com")
-            elif 'cloudflare' in error_str.lower() or 'captcha' in error_str.lower():
-                logger.error("   → Cloudflare protection: May need OAuth authentication")
-                logger.error("   → Configure KICK_CLIENT_ID and KICK_CLIENT_SECRET for official OAuth API")
             else:
                 logger.error("   → Check Kick credentials and network configuration")
-            
+
             if self.consecutive_errors >= self.max_consecutive_errors:
                 logger.error("   ⏰ Kick will enter cooldown to prevent API abuse")
-            
+
             return False, None
     
     def _record_authenticated_error(self, reason: str) -> tuple[bool, dict | None]:

@@ -394,6 +394,46 @@ class TestMainStartupFailClosed:
         assert exc.value.code == 1
         assert "YouTube" in caplog.text
 
+    @pytest.mark.parametrize(
+        ("env_var", "value"),
+        [
+            ("YOUTUBE_USERNAME", "@real_channel"),
+            ("YOUTUBE_USERNAMES", "@channel_one,@channel_two"),
+        ],
+    )
+    def test_implicit_youtube_with_username_and_no_api_key_fails_closed(
+        self, monkeypatch, caplog, env_var, value
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("KICK_ENABLE", "True")
+        monkeypatch.setenv(env_var, value)
+
+        monkeypatch.setattr(module, "enforce_required_secrets", lambda: None)
+        monkeypatch.setattr(
+            module, "TwitchPlatform", self._stub_platform("Twitch", False)
+        )
+        monkeypatch.setattr(
+            module,
+            "YouTubePlatform",
+            self._stub_platform("YouTube", False, username=None),
+        )
+        monkeypatch.setattr(module, "KickPlatform", self._stub_platform("Kick", True))
+
+        with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exc:
+            module.main()
+
+        assert exc.value.code == 1
+        assert "YouTube" in caplog.text
+
+    def test_placeholder_youtube_username_does_not_mark_youtube_expected(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("YOUTUBE_USERNAME", "your_youtube_username")
+        monkeypatch.setenv("KICK_ENABLE", "True")
+
+        assert module._is_streaming_platform_expected(YouTubePlatform()) is False
+
     def test_explicit_false_disables_twitch_and_youtube_even_with_credentials(
         self, monkeypatch
     ):
@@ -884,6 +924,51 @@ class TestKickAuthenticationAndRefresh:
         assert platform.consecutive_errors == 1
         assert secret_marker not in caplog.text
         assert "ConnectionError" in caplog.text
+
+    def test_kick_public_request_exception_logs_type_only_without_url_or_secret(
+        self, monkeypatch, caplog
+    ):
+        synthetic_secret = "YOUR_KICK_TEST_TOKEN"
+        synthetic_url = f"https://kick.com/api/v2/channels/streamer/livestream?token={synthetic_secret}"
+
+        platform = KickPlatform()
+        platform.enabled = True
+        platform.use_auth = False
+
+        def raise_request_error(*args, **kwargs):
+            raise requests.RequestException(f"Request failed for {synthetic_url}")
+
+        monkeypatch.setattr(requests, "get", raise_request_error)
+
+        with caplog.at_level(logging.ERROR):
+            assert platform.is_live("streamer") == (False, None)
+
+        assert platform.last_check_failed is True
+        assert platform.consecutive_errors == 1
+        assert "RequestException" in caplog.text
+        assert synthetic_secret not in caplog.text
+        assert "https://kick.com/api/v2" not in caplog.text
+
+        caplog.clear()
+
+        def raise_http_error(*args, **kwargs):
+            err = requests.HTTPError(
+                f"502 Server Error for url: {synthetic_url}",
+                response=_make_response(502),
+            )
+            raise err
+
+        monkeypatch.setattr(requests, "get", raise_http_error)
+
+        with caplog.at_level(logging.ERROR):
+            assert platform.is_live("streamer") == (False, None)
+
+        assert platform.last_check_failed is True
+        assert platform.consecutive_errors == 2
+        assert "HTTPError" in caplog.text
+        assert "HTTP 502" in caplog.text
+        assert synthetic_secret not in caplog.text
+        assert "https://kick.com/api/v2" not in caplog.text
 
     def test_live_kick_stream_survives_consecutive_api_errors_without_false_offline(
         self, monkeypatch

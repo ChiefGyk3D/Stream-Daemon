@@ -290,9 +290,9 @@ Stream Daemon does not ship working defaults. A secret is **required** when the 
 
 | Secret | Needed by | Without it |
 |---|---|---|
-| `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | Twitch monitoring | Twitch is skipped with a warning; the daemon exits if no streaming platform is left |
-| `YOUTUBE_API_KEY` | YouTube monitoring | YouTube is skipped with a warning |
-| `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET` | Kick (optional) | Kick uses its public API |
+| `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | `TWITCH_ENABLE=True` (or implicitly when `TWITCH_ENABLE` is unset and Twitch is configured) | Refuses to start when enabled or configured; skipped when `TWITCH_ENABLE=False` |
+| `YOUTUBE_API_KEY` | `YOUTUBE_ENABLE=True` (or implicitly when `YOUTUBE_ENABLE` is unset and YouTube is configured) | Refuses to start when enabled or configured; skipped when `YOUTUBE_ENABLE=False` |
+| `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET` | `KICK_ENABLE=True` (optional) | Kick uses its public API only when both are unset; a template value or partial pair refuses to start |
 | `MASTODON_ACCESS_TOKEN` | `MASTODON_ENABLE_POSTING=True` | Refuses to start |
 | `MASTODON_CLIENT_ID`, `MASTODON_CLIENT_SECRET` | Optional | Leave empty, or set both; a template value refuses to start |
 | `BLUESKY_APP_PASSWORD` | `BLUESKY_ENABLE_POSTING=True` | Refuses to start |
@@ -302,7 +302,7 @@ Stream Daemon does not ship working defaults. A secret is **required** when the 
 | `SECRETS_VAULT_TOKEN` | `SECRETS_MANAGER=vault` | Refuses to start |
 | `DOPPLER_TOKEN` | Doppler (optional) | Leave empty to not use Doppler; a template value refuses to start |
 
-Put each one in the environment or `.env` (local development), or in Doppler, AWS Secrets Manager, or HashiCorp Vault (production; they override `.env`). `TWITCH_ENABLE` and `YOUTUBE_ENABLE` are not read by the code today: those two start whenever their credentials are present. Copy `.env.example` to `.env` and fill in only the features you use.
+Put each one in the environment or `.env` (local development), or in Doppler, AWS Secrets Manager, or HashiCorp Vault (production; they override `.env`). Setting `TWITCH_ENABLE=False` or `YOUTUBE_ENABLE=False` explicitly disables that platform even when credentials are present in Doppler or the environment; when `TWITCH_ENABLE` or `YOUTUBE_ENABLE` is unset, that platform starts automatically if its credentials or target channel/username are configured. Copy `.env.example` to `.env` and fill in only the features you use.
 
 ### Docker Quick Start
 

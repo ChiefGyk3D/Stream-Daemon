@@ -98,7 +98,10 @@ def _is_streaming_platform_expected(platform) -> bool:
     if platform.name == 'YouTube':
         has_api_key = _has_secret_configured('YouTube', 'api_key')
         has_channel_id = _has_real_config_value(get_config('YouTube', 'channel_id'))
-        return has_api_key or has_channel_id
+        has_usernames = _has_real_config_value(
+            get_config('YouTube', 'username')
+        ) or any(_has_real_config_value(u) for u in get_usernames('YouTube'))
+        return has_api_key or has_channel_id or has_usernames
     return False
 
 
