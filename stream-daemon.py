@@ -250,13 +250,6 @@ def main(stop_event: threading.Event | None = None):
     We wrote 3,000 lines of Python for this shit.
     """
     
-    logger.info("="*60)
-    logger.info("🚀 Stream Daemon Starting...")
-    logger.info("="*60)
-    
-    # Refuse to start if an enabled feature has an empty or placeholder secret.
-    enforce_required_secrets()
-
     stop_event = stop_event if stop_event is not None else threading.Event()
     received_signals: list[str] = []
     previous_handlers: dict[int, object] = {}
@@ -264,6 +257,17 @@ def main(stop_event: threading.Event | None = None):
 
     try:
         previous_handlers = register_signal_handlers(stop_event, received_signals)
+
+        logger.info("="*60)
+        logger.info("🚀 Stream Daemon Starting...")
+        logger.info("="*60)
+
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
+
+        # Refuse to start if an enabled feature has an empty or placeholder secret.
+        enforce_required_secrets()
 
         if stop_event.is_set():
             _log_clean_shutdown(received_signals)
@@ -396,6 +400,10 @@ def main(stop_event: threading.Event | None = None):
         live_sections = parse_sectioned_message_file(messages_file)
         end_sections = parse_sectioned_message_file(end_messages_file)
 
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
+
         if not live_sections:
             logger.error(f"✗ Failed to load messages from {messages_file}")
             sys.exit(1)
@@ -450,6 +458,10 @@ def main(stop_event: threading.Event | None = None):
                     logger.info(f"  • Monitoring {platform.name}/{username}")
             else:
                 logger.warning(f"⚠ No username(s) configured for {platform.name}, skipping")
+
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
 
         if not stream_statuses:
             logger.error("✗ No usernames configured for any streaming platforms!")
@@ -517,6 +529,26 @@ def main(stop_event: threading.Event | None = None):
                     try:
                         # Poll stream and update status (skip update when check failed)
                         state_changed = _poll_stream_status(platform, status)
+                        if getattr(platform, 'last_check_failed', False):
+                            failed_streams += 1
+                            stream_consecutive_errors[status_key] = (
+                                stream_consecutive_errors.get(status_key, 0) + 1
+                            )
+                            err_count = stream_consecutive_errors[status_key]
+                            health.record_event(
+                                'last_platform_error',
+                                {
+                                    'platform': status.platform_name,
+                                    'error': 'PlatformCheckFailed',
+                                },
+                            )
+                            if err_count >= max_consecutive_errors:
+                                health.set_component(
+                                    platform.name,
+                                    False,
+                                    detail=f"{err_count} consecutive check errors",
+                                )
+                            continue
 
                         stream_consecutive_errors[status_key] = 0
                         platform_still_unhealthy = any(
@@ -540,6 +572,8 @@ def main(stop_event: threading.Event | None = None):
 
                                 # Update Discord embeds with fresh stream data (viewer count, thumbnail)
                                 for social in enabled_social:
+                                    if stop_event.is_set():
+                                        break
                                     if isinstance(social, DiscordPlatform) and status.stream_data:
                                         try:
                                             if social.update_stream(
@@ -717,8 +751,12 @@ def main(stop_event: threading.Event | None = None):
                                 # Handle Discord separately (update embeds)
                                 discord_count = 0
                                 for social in enabled_social:
+                                    if stop_event.is_set():
+                                        break
                                     if isinstance(social, DiscordPlatform):
                                         for status_key in platforms_that_went_live:
+                                            if stop_event.is_set():
+                                                break
                                             status = stream_statuses[status_key]
                                             if social.end_stream(status.platform_name, status.stream_data or {}, status.url):
                                                 discord_count += 1
@@ -726,7 +764,7 @@ def main(stop_event: threading.Event | None = None):
 
                                 # Post to non-Discord platforms asynchronously
                                 non_discord_social = [s for s in enabled_social if not isinstance(s, DiscordPlatform)]
-                                if non_discord_social:
+                                if non_discord_social and not stop_event.is_set():
                                     post_results = post_to_social_async(
                                         enabled_social=non_discord_social,
                                         ai_generator=ai_generator,
@@ -748,8 +786,9 @@ def main(stop_event: threading.Event | None = None):
                                     logger.info(f"✓ Posted end message to {posted_count}/{len(enabled_social)} platform(s)")
 
                                 # Clear tracking since all streams ended
-                                platforms_that_went_live.clear()
-                                last_live_post_ids.clear()
+                                if not stop_event.is_set():
+                                    platforms_that_went_live.clear()
+                                    last_live_post_ids.clear()
                         else:
                             logger.debug("  Waiting for all streams to end (mode: single_when_all_end)")
 
@@ -767,15 +806,19 @@ def main(stop_event: threading.Event | None = None):
                             # Handle Discord separately (update embeds)
                             discord_count = 0
                             for social in enabled_social:
+                                if stop_event.is_set():
+                                    break
                                 if isinstance(social, DiscordPlatform):
                                     for status in platforms_went_offline:
+                                        if stop_event.is_set():
+                                            break
                                         if social.end_stream(status.platform_name, status.stream_data or {}, status.url):
                                             discord_count += 1
                                             logger.debug(f"  ✓ Updated Discord embed for {status.platform_name}/{status.username}")
 
                             # Post to non-Discord platforms asynchronously
                             non_discord_social = [s for s in enabled_social if not isinstance(s, DiscordPlatform)]
-                            if non_discord_social:
+                            if non_discord_social and not stop_event.is_set():
                                 post_results = post_to_social_async(
                                     enabled_social=non_discord_social,
                                     ai_generator=ai_generator,
@@ -815,6 +858,8 @@ def main(stop_event: threading.Event | None = None):
                             # Handle Discord separately (update embed)
                             discord_count = 0
                             for social in enabled_social:
+                                if stop_event.is_set():
+                                    break
                                 if isinstance(social, DiscordPlatform) and social.end_stream(status.platform_name, status.stream_data or {}, status.url):
                                     discord_count += 1
                                     logger.debug("  ✓ Updated Discord embed to show stream ended")
@@ -827,7 +872,7 @@ def main(stop_event: threading.Event | None = None):
 
                             # Post to non-Discord platforms asynchronously
                             non_discord_social = [s for s in enabled_social if not isinstance(s, DiscordPlatform)]
-                            if non_discord_social:
+                            if non_discord_social and not stop_event.is_set():
                                 post_results = post_to_social_async(
                                     enabled_social=non_discord_social,
                                     ai_generator=ai_generator,

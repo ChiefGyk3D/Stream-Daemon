@@ -14,11 +14,15 @@ import os
 import signal
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from hypeman_social.observability import HealthState
+
+from stream_daemon.platforms.streaming.twitch import TwitchPlatform
+from stream_daemon.platforms.streaming.youtube import YouTubePlatform
 
 ENV_VARS = [
     "DOPPLER_TOKEN",
@@ -36,12 +40,23 @@ ENV_VARS = [
     "MESSAGES_END_THREADING_MODE",
     "MESSAGES_POST_END_STREAM_MESSAGE",
     "MESSAGES_USE_PLATFORM_SPECIFIC_MESSAGES",
+    "TWITCH_ENABLE",
+    "TWITCH_CLIENT_ID",
+    "TWITCH_CLIENT_SECRET",
     "TWITCH_USERNAME",
     "TWITCH_USERNAMES",
+    "YOUTUBE_ENABLE",
+    "YOUTUBE_API_KEY",
+    "YOUTUBE_CHANNEL_ID",
     "YOUTUBE_USERNAME",
     "YOUTUBE_USERNAMES",
+    "KICK_ENABLE",
     "KICK_USERNAME",
     "KICK_USERNAMES",
+    "MASTODON_ENABLE_POSTING",
+    "BLUESKY_ENABLE_POSTING",
+    "DISCORD_ENABLE_POSTING",
+    "MATRIX_ENABLE_POSTING",
 ]
 
 
@@ -66,6 +81,7 @@ class _FakeStreamingPlatform:
         self.name = name
         self._enabled = enabled
         self._is_live_fn = is_live_fn or (lambda _username: (False, None))
+        self.last_check_failed = False
 
     def authenticate(self) -> bool:
         return self._enabled
@@ -921,3 +937,369 @@ class TestLoopBackoffAndUnhealthyExit:
         assert exc.value.code == 1
         assert stop_event.waits == [60, 120, 60, 60, 120]
         assert created_health[0].is_healthy() is False
+
+
+class TestAdapterFailurePropagation:
+    """Caught adapter errors propagate via last_check_failed to health and backoff."""
+
+    def test_twitch_adapter_sets_and_clears_last_check_failed(self, monkeypatch):
+        platform = TwitchPlatform()
+        platform.enabled = True
+        platform.client_id = "test_client"
+        platform.client_secret = "test_secret"
+        assert platform.last_check_failed is False
+
+        def _raise_timeout(coro):
+            coro.close()
+            raise TimeoutError("twitch timed out")
+
+        monkeypatch.setattr(
+            "stream_daemon.platforms.streaming.twitch.asyncio.run", _raise_timeout
+        )
+        assert platform.is_live("alice") == (False, None)
+        assert platform.last_check_failed is True
+        assert platform.consecutive_errors == 1
+
+        # Entering cooldown also keeps last_check_failed True
+        platform.consecutive_errors = platform.max_consecutive_errors
+        platform.error_cooldown_time = None
+        assert platform.is_live("alice") == (False, None)
+        assert platform.last_check_failed is True
+        assert platform.error_cooldown_time is not None
+
+        # Active cooldown keeps last_check_failed True
+        assert platform.is_live("alice") == (False, None)
+        assert platform.last_check_failed is True
+
+        # Confirmed offline check clears last_check_failed and consecutive_errors
+        platform.consecutive_errors = 1
+        platform.error_cooldown_time = None
+
+        def _return_offline(coro):
+            coro.close()
+            return (False, None)
+
+        monkeypatch.setattr(
+            "stream_daemon.platforms.streaming.twitch.asyncio.run", _return_offline
+        )
+        assert platform.is_live("alice") == (False, None)
+        assert platform.last_check_failed is False
+        assert platform.consecutive_errors == 0
+
+    def test_youtube_adapter_sets_and_clears_last_check_failed(self):
+        platform = YouTubePlatform()
+        platform.enabled = True
+        platform.username = "@alice"
+        platform.channel_id = "UC_TEST_CHANNEL"
+        assert platform.last_check_failed is False
+
+        mock_client = MagicMock()
+        mock_client.channels.return_value.list.return_value.execute.side_effect = (
+            RuntimeError("quotaExceeded for YouTube Data API")
+        )
+        platform.client = mock_client
+
+        # Caught quota error sets last_check_failed=True and activates quota cooldown
+        assert platform.is_live("@alice") == (False, None)
+        assert platform.last_check_failed is True
+        assert platform.quota_exceeded is True
+        assert platform.consecutive_errors == 1
+
+        # Active quota cooldown keeps last_check_failed=True
+        assert platform.is_live("@alice") == (False, None)
+        assert platform.last_check_failed is True
+
+        # Active error cooldown also keeps last_check_failed=True
+        platform.quota_exceeded = False
+        platform.quota_exceeded_time = None
+        platform.consecutive_errors = platform.max_consecutive_errors
+        platform.error_cooldown_time = datetime.now(UTC)
+        assert platform.is_live("@alice") == (False, None)
+        assert platform.last_check_failed is True
+
+        # Confirmed offline response clears last_check_failed and consecutive_errors
+        platform.consecutive_errors = 2
+        platform.error_cooldown_time = None
+        mock_client.channels.return_value.list.return_value.execute.side_effect = None
+        mock_client.channels.return_value.list.return_value.execute.return_value = {
+            "items": [
+                {"contentDetails": {"relatedPlaylists": {"uploads": "UU_UPLOADS"}}}
+            ]
+        }
+        mock_client.playlistItems.return_value.list.return_value.execute.return_value = {
+            "items": [{"snippet": {"resourceId": {"videoId": "vid123"}}}]
+        }
+        mock_client.videos.return_value.list.return_value.execute.return_value = {
+            "items": [{"snippet": {"liveBroadcastContent": "none"}}]
+        }
+
+        assert platform.is_live("@alice") == (False, None)
+        assert platform.last_check_failed is False
+        assert platform.consecutive_errors == 0
+
+    def test_caught_adapter_failure_marks_component_unhealthy_preserves_live_and_recovers(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_POST_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "2")
+
+        stream_data = {
+            "title": "Live Stream",
+            "viewer_count": 25,
+            "url": "https://example.test/live",
+        }
+        # Cycles 1-2: Twitch live (debounces to LIVE).
+        # Cycles 3-4: Twitch returns (False, None) with last_check_failed=True
+        #   -> must stay LIVE (no offline post), increment consecutive errors to 2, flip Twitch unhealthy.
+        # Cycle 5: Twitch succeeds again -> Twitch recovers healthy.
+        twitch_states = iter(
+            [
+                (True, stream_data, False),
+                (True, stream_data, False),
+                (False, None, True),
+                (False, None, True),
+                (True, stream_data, False),
+            ]
+        )
+        health_history: list[bool] = []
+        posted_events: list[bool] = []
+
+        twitch = _FakeStreamingPlatform("Twitch", enabled=True)
+
+        def _twitch_check(_username):
+            is_live, data, failed = next(twitch_states)
+            twitch.last_check_failed = failed
+            return is_live, data
+
+        twitch._is_live_fn = _twitch_check
+        youtube = _FakeStreamingPlatform(
+            "YouTube", enabled=True, is_live_fn=lambda _u: (False, None)
+        )
+
+        def _record_post(**kwargs):
+            posted_events.append(kwargs["is_stream_start"])
+            return {"Mastodon": "post-1"}
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            youtube=youtube,
+            usernames={"Twitch": ["alice"], "YouTube": ["bob"]},
+            post_fn=_record_post,
+        )
+
+        def _on_wait(_timeout, ev):
+            health_history.append(created_health[0].is_healthy())
+            if len(health_history) >= 5:
+                ev.set()
+
+        stop_event = _RecordingStopEvent(on_wait=_on_wait)
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        # Only the live start announcement should have posted; no false offline post!
+        assert posted_events == [True]
+        # Cycle 4 hits 2 consecutive adapter failures -> unhealthy; cycle 5 recovers -> healthy
+        assert health_history == [True, True, True, False, True]
+        snap = created_health[0].snapshot()
+        assert snap["components"]["Twitch"]["healthy"] is True
+        assert snap["events"]["last_platform_error"]["detail"] == {
+            "platform": "Twitch",
+            "error": "PlatformCheckFailed",
+        }
+
+    def test_all_adapters_reporting_last_check_failed_triggers_loop_backoff_and_exit_one(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "3")
+        monkeypatch.setenv("SETTINGS_MAX_BACKOFF", "3600")
+
+        twitch = _FakeStreamingPlatform("Twitch", enabled=True)
+
+        def _twitch_caught_error(_username):
+            twitch.last_check_failed = True
+            return False, None
+
+        twitch._is_live_fn = _twitch_caught_error
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            usernames={"Twitch": ["alice"]},
+        )
+        stop_event = _RecordingStopEvent()
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 1
+        assert stop_event.waits == [60, 120]
+        health = created_health[0]
+        assert health.is_healthy() is False
+        snap = health.snapshot()
+        assert snap["components"]["Twitch"]["healthy"] is False
+        assert snap["components"]["loop"]["healthy"] is False
+        assert snap["events"]["last_error"]["detail"] == "_AllPlatformChecksFailedError"
+
+
+class TestCopilotShutdownEdgeCases:
+    """Regression tests for startup preflight, message validation, and offline shutdown checks."""
+
+    def test_sigterm_during_secret_preflight_exits_zero_and_restores_handlers(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        platform_constructed: list[str] = []
+
+        def _forbid_platform():
+            platform_constructed.append("Twitch")
+            return _FakeStreamingPlatform("Twitch", enabled=True)
+
+        _wire_main_harness(monkeypatch, module)
+        monkeypatch.setattr(module, "TwitchPlatform", _forbid_platform)
+
+        def _sigterm_in_preflight():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        monkeypatch.setattr(module, "enforce_required_secrets", _sigterm_in_preflight)
+
+        prior_sigterm = signal.getsignal(signal.SIGTERM)
+        prior_sigint = signal.getsignal(signal.SIGINT)
+        stop_event = threading.Event()
+
+        with caplog.at_level(logging.INFO), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert stop_event.is_set() is True
+        assert platform_constructed == []
+        assert "SIGTERM" in caplog.text
+        assert "stopped cleanly" in caplog.text
+        assert signal.getsignal(signal.SIGTERM) == prior_sigterm
+        assert signal.getsignal(signal.SIGINT) == prior_sigint
+
+    def test_sigterm_during_empty_message_load_exits_zero_instead_of_fatal_one(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        health_server = MagicMock()
+        _wire_main_harness(monkeypatch, module, health_server=health_server)
+
+        def _sigterm_returning_empty(_path):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return {}
+
+        monkeypatch.setattr(
+            module, "parse_sectioned_message_file", _sigterm_returning_empty
+        )
+
+        prior_sigterm = signal.getsignal(signal.SIGTERM)
+        prior_sigint = signal.getsignal(signal.SIGINT)
+        stop_event = threading.Event()
+
+        with caplog.at_level(logging.INFO), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert stop_event.is_set() is True
+        assert "SIGTERM" in caplog.text
+        assert "stopped cleanly" in caplog.text
+        health_server.shutdown.assert_called_once()
+        health_server.server_close.assert_called_once()
+        assert signal.getsignal(signal.SIGTERM) == prior_sigterm
+        assert signal.getsignal(signal.SIGINT) == prior_sigint
+
+    @pytest.mark.parametrize(
+        "end_mode",
+        ["combined", "single_when_all_end", "separate"],
+    )
+    def test_sigterm_during_offline_discord_update_skips_remaining_offline_posts(
+        self, monkeypatch, end_mode
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_POST_INTERVAL", "1")
+        monkeypatch.setenv("MESSAGES_LIVE_THREADING_MODE", "combined")
+        monkeypatch.setenv("MESSAGES_END_THREADING_MODE", end_mode)
+
+        stream_data = {
+            "title": "Live Stream",
+            "viewer_count": 30,
+            "url": "https://example.test/live",
+        }
+        # Cycles 1-2: both LIVE (debounces to LIVE).
+        # Cycles 3-4: both OFFLINE (debounces to OFFLINE -> triggers end posts).
+        twitch_seq = iter(
+            [
+                (True, stream_data),
+                (True, stream_data),
+                (False, None),
+                (False, None),
+            ]
+        )
+        youtube_seq = iter(
+            [
+                (True, stream_data),
+                (True, stream_data),
+                (False, None),
+                (False, None),
+            ]
+        )
+
+        stop_event = _RecordingStopEvent()
+        discord_end_calls: list[str] = []
+        non_discord_offline_calls: list[str] = []
+
+        class _StoppingDiscordPlatform(module.DiscordPlatform):
+            def __init__(self):
+                self.name = "Discord"
+
+            def authenticate(self) -> bool:
+                return True
+
+            def update_stream(self, _platform_name, _stream_data, _url):
+                return True
+
+            def end_stream(self, platform_name, _stream_data, _url):
+                discord_end_calls.append(platform_name)
+                # Request shutdown during the first Discord offline embed update
+                stop_event.set()
+                return True
+
+        def _record_post(**kwargs):
+            if not kwargs["is_stream_start"]:
+                non_discord_offline_calls.append(kwargs["platform_name"])
+            return {"Mastodon": "post-id-1"}
+
+        twitch = _FakeStreamingPlatform(
+            "Twitch", enabled=True, is_live_fn=lambda _u: next(twitch_seq)
+        )
+        youtube = _FakeStreamingPlatform(
+            "YouTube", enabled=True, is_live_fn=lambda _u: next(youtube_seq)
+        )
+
+        _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            youtube=youtube,
+            usernames={"Twitch": ["alice"], "YouTube": ["bob"]},
+            post_fn=_record_post,
+        )
+        monkeypatch.setattr(module, "DiscordPlatform", _StoppingDiscordPlatform)
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        # Only the first Discord offline update ran before stop_event halted the rest
+        assert len(discord_end_calls) == 1
+        assert non_discord_offline_calls == []

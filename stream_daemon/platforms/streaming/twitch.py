@@ -35,6 +35,7 @@ class TwitchPlatform(StreamingPlatform):
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.error_cooldown_time = None  # Track when error cooldown started
+        self.last_check_failed = False
         
     def authenticate(self) -> bool:
         """Authenticate with Twitch API with error handling."""
@@ -66,6 +67,7 @@ class TwitchPlatform(StreamingPlatform):
             asyncio.run(test_auth())
             self.enabled = True
             self.consecutive_errors = 0
+            self.last_check_failed = False
             logger.info("✓ Twitch authenticated")
             return True
             
@@ -88,6 +90,7 @@ class TwitchPlatform(StreamingPlatform):
             tuple: (is_live, stream_data) or (False, None) on error
         """
         if not self.enabled or not self.client_id:
+            self.last_check_failed = False
             return False, None
         
         # Check if we're in error cooldown period (10 minutes after hitting max errors)
@@ -99,6 +102,7 @@ class TwitchPlatform(StreamingPlatform):
                     # Still in cooldown period
                     remaining_min = 10 - (time_since_error.seconds // 60)
                     logger.debug(f"Twitch in error cooldown (cooldown: {remaining_min} min remaining)")
+                    self.last_check_failed = True
                     return False, None
                 else:
                     # Cooldown expired, reset and try again
@@ -110,8 +114,10 @@ class TwitchPlatform(StreamingPlatform):
                 from datetime import datetime
                 self.error_cooldown_time = datetime.now(UTC)
                 logger.warning(f"⚠ Twitch disabled temporarily due to {self.consecutive_errors} consecutive errors (10 minute cooldown)")
+                self.last_check_failed = True
                 return False, None
-            
+
+        self.last_check_failed = False
         try:
             # Run async check synchronously
             async def check_live():
@@ -166,9 +172,11 @@ class TwitchPlatform(StreamingPlatform):
             
             result = asyncio.run(check_live())
             self.consecutive_errors = 0  # Reset on success
+            self.last_check_failed = False
             return result
             
         except TimeoutError:
+            self.last_check_failed = True
             self.consecutive_errors += 1
             logger.error(f"⚠ Twitch API timeout for {username}")
             logger.error(f"   Consecutive errors: {self.consecutive_errors}/{self.max_consecutive_errors}")
@@ -178,6 +186,7 @@ class TwitchPlatform(StreamingPlatform):
                 logger.error("   ⏰ Twitch will enter cooldown to prevent API abuse")
             return False, None
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+            self.last_check_failed = True
             self.consecutive_errors += 1
             error_str = str(e)
             error_type = type(e).__name__

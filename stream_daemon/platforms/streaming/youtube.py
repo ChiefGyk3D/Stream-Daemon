@@ -38,6 +38,7 @@ class YouTubePlatform(StreamingPlatform):
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.error_cooldown_time = None  # Track when error cooldown started
+        self.last_check_failed = False
         
     def authenticate(self) -> bool:
         """Authenticate with YouTube API with error handling."""
@@ -72,6 +73,7 @@ class YouTubePlatform(StreamingPlatform):
             
             self.enabled = True
             self.consecutive_errors = 0
+            self.last_check_failed = False
             logger.info("✓ YouTube authenticated")
             return True
             
@@ -134,6 +136,7 @@ class YouTubePlatform(StreamingPlatform):
             tuple: (is_live, stream_data) or (False, None) on error
         """
         if not self.enabled or not self.client:
+            self.last_check_failed = False
             return False, None
         
         # Check if we're in error cooldown period (10 minutes after hitting max errors)
@@ -144,6 +147,7 @@ class YouTubePlatform(StreamingPlatform):
                     # Still in cooldown period
                     remaining_min = 10 - (time_since_error.seconds // 60)
                     logger.debug(f"YouTube in error cooldown (cooldown: {remaining_min} min remaining)")
+                    self.last_check_failed = True
                     return False, None
                 else:
                     # Cooldown expired, reset and try again
@@ -154,6 +158,7 @@ class YouTubePlatform(StreamingPlatform):
                 # First time hitting max errors - start cooldown
                 self.error_cooldown_time = datetime.now(UTC)
                 logger.warning(f"⚠ YouTube disabled temporarily due to {self.consecutive_errors} consecutive errors (10 minute cooldown)")
+                self.last_check_failed = True
                 return False, None
         
         # Check if quota was exceeded recently (skip checks for 1 hour to avoid spam)
@@ -162,6 +167,7 @@ class YouTubePlatform(StreamingPlatform):
             if time_since_quota_error < timedelta(hours=1):
                 # Still in cooldown period
                 logger.debug(f"YouTube API quota exceeded, skipping check (cooldown: {60 - time_since_quota_error.seconds // 60} min remaining)")
+                self.last_check_failed = True
                 return False, None
             else:
                 # Cooldown expired, try again
@@ -171,6 +177,7 @@ class YouTubePlatform(StreamingPlatform):
                 self.consecutive_errors = 0
         
         # Determine which channel to check
+        self.last_check_failed = False
         channel_id_to_check = None
         
         try:
@@ -185,10 +192,12 @@ class YouTubePlatform(StreamingPlatform):
                 channel_id_to_check = self.channel_id
             
             if not channel_id_to_check:
+                self.last_check_failed = True
                 logger.error("No YouTube channel ID available")
                 return False, None
                 
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+            self.last_check_failed = True
             self.consecutive_errors += 1
             logger.error(f"Error resolving YouTube channel: {e}")
             return False, None
@@ -217,6 +226,8 @@ class YouTubePlatform(StreamingPlatform):
             
             if not response.get('items'):
                 logger.debug(f"No YouTube channel found for ID: {channel_id_to_check}")
+                self.consecutive_errors = 0
+                self.last_check_failed = False
                 return False, None
             
             # Step 2: Get the most recent video from uploads playlist (1 unit)
@@ -233,6 +244,8 @@ class YouTubePlatform(StreamingPlatform):
             
             if not playlist_response.get('items'):
                 logger.debug("No uploads found for YouTube channel")
+                self.consecutive_errors = 0
+                self.last_check_failed = False
                 return False, None
             
             video_id = playlist_response['items'][0]['snippet']['resourceId']['videoId']
@@ -257,12 +270,16 @@ class YouTubePlatform(StreamingPlatform):
                 if live_broadcast_content != 'live':
                     # Not currently live (could be upcoming or regular video)
                     logger.debug(f"YouTube video is not live (liveBroadcastContent: {live_broadcast_content})")
+                    self.consecutive_errors = 0
+                    self.last_check_failed = False
                     return False, None
                 
                 # Double-check with liveStreamingDetails (has actualEndTime = stream ended)
                 live_details = video_data.get('liveStreamingDetails')
                 if not live_details or live_details.get('actualEndTime'):
                     logger.debug("YouTube video marked as live but has no streaming details or already ended")
+                    self.consecutive_errors = 0
+                    self.last_check_failed = False
                     return False, None
                 
                 # Safe field access with defaults
@@ -288,12 +305,16 @@ class YouTubePlatform(StreamingPlatform):
                 
                 # Reset error counter on success
                 self.consecutive_errors = 0
+                self.last_check_failed = False
                 return True, stream_data
                 
+            self.consecutive_errors = 0
+            self.last_check_failed = False
             return False, None
             
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
             # Check if it's a quota exceeded error
+            self.last_check_failed = True
             self.consecutive_errors += 1
             error_str = str(e)
             error_type = type(e).__name__
@@ -365,5 +386,7 @@ class YouTubePlatform(StreamingPlatform):
             
             return None
         except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+            self.last_check_failed = True
+            self.consecutive_errors += 1
             logger.warning(f"Error resolving YouTube channel ID for {username}: {e}")
             return None
