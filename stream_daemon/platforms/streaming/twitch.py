@@ -13,7 +13,12 @@ from datetime import UTC
 
 from twitchAPI.twitch import Twitch
 
-from stream_daemon.config import backend_env_names, get_secret
+from stream_daemon.config import (
+    backend_env_names,
+    get_bool_config,
+    get_config,
+    get_secret,
+)
 from stream_daemon.platforms.base import StreamingPlatform
 
 logger = logging.getLogger(__name__)
@@ -33,6 +38,11 @@ class TwitchPlatform(StreamingPlatform):
         
     def authenticate(self) -> bool:
         """Authenticate with Twitch API with error handling."""
+        enable_raw = get_config('Twitch', 'enable')
+        if enable_raw is not None and not get_bool_config('Twitch', 'enable', default=False):
+            self.enabled = False
+            return False
+
         try:
             self.client_id = get_secret('Twitch', 'client_id', **backend_env_names('Twitch'))
             self.client_secret = get_secret('Twitch', 'client_secret', **backend_env_names('Twitch'))

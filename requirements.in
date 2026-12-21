@@ -27,12 +27,12 @@
 # ollama, google-genai, beautifulsoup4, boto3, hvac, dopplersdk.
 hypeman-social[all,aws,vault,doppler]>=0.3.4,<0.4
 
-twitchAPI==4.6.0
+twitchAPI==4.6.1
 python-dotenv==1.2.4
-google-api-python-client==2.202.0
+google-api-python-client==2.204.1
 # CVE-2025-4565 fix: Requires protobuf >= 4.25.8 (v4), >= 5.29.5 (v5), or >= 6.31.1 (v6)
 # Using v4 for compatibility; upgrade to v5/v6 requires testing
-protobuf==7.36.2
+protobuf==7.37.0
 # CVE-2024-45590, CVE-2024-42473: Fixed in requests >= 2.32.2
 # CVE-2024-6472: Fixed in requests >= 2.32.4
 # Using latest stable version 2.32.5
@@ -51,7 +51,7 @@ urllib3==2.8.0
 # pip symbolic link extraction vulnerability fix
 # Ensures pip >= 24.2 for CVE fixes
 # GHSA-58qw-9mgm-455v, GHSA-jp4c-xjxw-mgf9, GHSA-wf93-45jw-7689: fixed in pip >= 26.1.2
-pip==26.3
+pip==26.3.1
 # Testing framework
 pytest==9.2.0
 pytest-asyncio==1.5.0

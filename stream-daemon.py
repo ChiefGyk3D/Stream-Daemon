@@ -16,18 +16,23 @@ import threading
 import time
 
 from dotenv import load_dotenv
+from hypeman_social.config.secrets import _doppler_project_values
 from hypeman_social.observability import HealthState, start_health_server
 
 from stream_daemon.ai import AIMessageGenerator
 
 # Import from modularized package
 from stream_daemon.config import (
+    backend_env_names,
     get_bool_config,
     get_config,
     get_int_config,
+    get_secret,
     get_usernames,
+    is_placeholder,
 )
 from stream_daemon.config.preflight import enforce_required_secrets
+from stream_daemon.config.secrets import raw_doppler_secret
 from stream_daemon.models import StreamState, StreamStatus
 from stream_daemon.platforms.social import (
     BlueskyPlatform,
@@ -168,6 +173,69 @@ def _log_clean_shutdown(received_signals: list[str]) -> None:
     logger.info("👋 Stream Daemon stopped cleanly")
 
 
+def _has_secret_configured(platform_name: str, key: str) -> bool:
+    """Return True if a non-placeholder secret exists via secrets backend or env."""
+    if get_secret(platform_name, key, **backend_env_names(platform_name)):
+        return True
+    if os.getenv('DOPPLER_TOKEN'):
+        raw_doppler = raw_doppler_secret(_doppler_project_values(), platform_name, key)
+        if raw_doppler and not is_placeholder(raw_doppler):
+            return True
+    raw_env = os.getenv(f'{platform_name.upper()}_{key.upper()}', '').strip()
+    return bool(raw_env and not is_placeholder(raw_env))
+
+
+def _has_real_config_value(value: str | None) -> bool:
+    """Return True if a config value is present and not a template placeholder."""
+    return bool(value and str(value).strip() and not is_placeholder(value))
+
+
+def _is_streaming_platform_expected(platform) -> bool:
+    """Return True if a streaming platform is explicitly enabled or implicitly configured.
+
+    Evaluated purely from configuration and secrets before authenticate() runs,
+    so an early auth failure never hides a configured platform.
+    """
+    enable_raw = get_config(platform.name, 'enable')
+    if enable_raw is not None:
+        return get_bool_config(platform.name, 'enable', default=False)
+    # When *_ENABLE is unset, Twitch and YouTube still start when configured.
+    if platform.name == 'Twitch':
+        has_creds = (
+            _has_secret_configured('Twitch', 'client_id')
+            and _has_secret_configured('Twitch', 'client_secret')
+        )
+        has_usernames = any(_has_real_config_value(u) for u in get_usernames('Twitch'))
+        return has_creds or has_usernames
+    if platform.name == 'YouTube':
+        has_api_key = _has_secret_configured('YouTube', 'api_key')
+        has_channel_id = _has_real_config_value(get_config('YouTube', 'channel_id'))
+        has_usernames = _has_real_config_value(
+            get_config('YouTube', 'username')
+        ) or any(_has_real_config_value(u) for u in get_usernames('YouTube'))
+        return has_api_key or has_channel_id or has_usernames
+    return False
+
+
+def _is_social_platform_expected(platform) -> bool:
+    """Return True if a social platform is explicitly enabled for posting."""
+    return get_bool_config(platform.name, 'enable_posting', default=False)
+
+
+def _poll_stream_status(platform, status: StreamStatus) -> bool:
+    """Poll one stream and update status unless the platform reported a check error."""
+    is_live, stream_data = platform.is_live(status.username)
+    if getattr(platform, 'last_check_failed', False):
+        logger.warning(
+            "⚠ Skipping status update for %s/%s due to check error; preserving state (%s)",
+            status.platform_name,
+            status.username,
+            status.state.value,
+        )
+        return False
+    return status.update(is_live, stream_data)
+
+
 # ===========================================
 # MAIN APPLICATION
 # ===========================================
@@ -209,15 +277,27 @@ def main(stop_event: threading.Event | None = None):
         ]
 
         enabled_streaming = []
+        failed_streaming = []
         for platform in streaming_platforms:
             if stop_event.is_set():
                 break
+            expected = _is_streaming_platform_expected(platform)
             if platform.authenticate():
                 enabled_streaming.append(platform)
+            elif expected:
+                failed_streaming.append(platform.name)
 
         if stop_event.is_set():
             _log_clean_shutdown(received_signals)
             sys.exit(0)
+
+        if failed_streaming:
+            logger.error(
+                "✗ Enabled streaming platform(s) failed authentication at startup: %s",
+                ", ".join(failed_streaming),
+            )
+            logger.error("   Refusing to start in degraded state; fix connectivity or credentials.")
+            sys.exit(1)
 
         if not enabled_streaming:
             logger.error("✗ No streaming platforms configured!")
@@ -233,15 +313,27 @@ def main(stop_event: threading.Event | None = None):
         ]
 
         enabled_social = []
+        failed_social = []
         for platform in social_platforms:
             if stop_event.is_set():
                 break
+            expected = _is_social_platform_expected(platform)
             if platform.authenticate():
                 enabled_social.append(platform)
+            elif expected:
+                failed_social.append(platform.name)
 
         if stop_event.is_set():
             _log_clean_shutdown(received_signals)
             sys.exit(0)
+
+        if failed_social:
+            logger.error(
+                "✗ Enabled social platform(s) failed authentication at startup: %s",
+                ", ".join(failed_social),
+            )
+            logger.error("   Refusing to start in degraded state; fix connectivity or credentials.")
+            sys.exit(1)
 
         if not enabled_social:
             logger.error("✗ No social platforms configured!")
@@ -423,11 +515,8 @@ def main(stop_event: threading.Event | None = None):
 
                     checked_streams += 1
                     try:
-                        # Check if stream is live (returns is_live bool and stream_data dict)
-                        is_live, stream_data = platform.is_live(status.username)
-
-                        # Update status and check if state changed
-                        state_changed = status.update(is_live, stream_data)
+                        # Poll stream and update status (skip update when check failed)
+                        state_changed = _poll_stream_status(platform, status)
 
                         stream_consecutive_errors[status_key] = 0
                         platform_still_unhealthy = any(

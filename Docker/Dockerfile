@@ -50,6 +50,8 @@ WORKDIR /app
 ENV VIRTUAL_ENV=/opt/venv
 RUN python -m venv $VIRTUAL_ENV
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
+# Flush stdout/stderr immediately so logs reach journald and podman/docker logs
+ENV PYTHONUNBUFFERED=1
 
 # Copy requirements first for better caching. The repository has exactly one
 # requirements.txt (the root one) — the Docker/ copy it once mirrored drifted

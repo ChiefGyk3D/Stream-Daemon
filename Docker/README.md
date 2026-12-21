@@ -253,6 +253,65 @@ doppler run -- docker-compose up -d
 
 Doppler CLI automatically provides all secrets to the container.
 
+### Method 5: Rootless Podman and Quadlet
+
+Stream Daemon ships with a Podman-compatible Compose file (`Docker/docker-compose.example.yml`) and a rootless Podman Quadlet unit (`Docker/stream-daemon.container`).
+
+#### Podman Compose
+
+Run from the repository root:
+
+```bash
+cp Docker/docker-compose.example.yml Docker/docker-compose.yml
+# Edit Docker/docker-compose.yml with your credentials and image choice
+podman compose -f Docker/docker-compose.yml up -d
+```
+
+Notes for rootless Podman Compose:
+- Timezone defaults to `TZ=UTC` in `environment:` (no `/etc/timezone` bind mount, which fails on minimal or non-Debian hosts).
+- Logs omit an active `logging:` block so Podman defaults to `journald` and Docker uses its host default (commented `journald` and `json-file` variants are included in the file), and `Docker/Dockerfile` sets `PYTHONUNBUFFERED=1` so output appears immediately in `podman logs` and `journalctl`.
+- `HEALTH_PORT=8080` is enabled by default with a loopback `/healthz` health check.
+- If you mount writable host paths, uncomment `userns_mode: "keep-id:uid=1000,gid=1000"` so container UID/GID 1000 maps to your host user. On SELinux hosts, append `:ro,Z` to custom local file mounts (never relabel `/etc/localtime`).
+
+#### Rootless Podman Quadlet (systemd user service)
+
+Run these commands from the repository root (if you are in the `Docker/` directory, run `cd ..` first):
+
+1. **Create a restricted environment file:**
+   ```bash
+   mkdir -p ~/.config/stream-daemon
+   cp .env.example ~/.config/stream-daemon/stream-daemon.env
+   chmod 600 ~/.config/stream-daemon/stream-daemon.env
+   # Edit ~/.config/stream-daemon/stream-daemon.env with your credentials
+   ```
+
+2. **Install the Quadlet unit:**
+   ```bash
+   mkdir -p ~/.config/containers/systemd
+   cp Docker/stream-daemon.container ~/.config/containers/systemd/stream-daemon.container
+   ```
+
+3. **Reload systemd and start the service:**
+   ```bash
+   # Quadlet's systemd generator applies [Install] during daemon-reload
+   # (creating the default.target.wants symlink automatically). Do not run
+   # `systemctl --user enable`, which fails on generated transient units.
+   systemctl --user daemon-reload
+   systemctl --user start stream-daemon.service
+   ```
+
+4. **Enable linger so the service starts at boot without an active login:**
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+
+5. **Inspect logs and health:**
+   ```bash
+   systemctl --user status stream-daemon.service
+   journalctl --user -u stream-daemon.service -f
+   podman healthcheck run stream-daemon
+   ```
+
 ## ⚙️ Configuration
 
 ### Environment Variables
