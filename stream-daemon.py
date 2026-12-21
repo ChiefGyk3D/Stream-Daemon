@@ -20,9 +20,11 @@ from stream_daemon.ai import AIMessageGenerator
 
 # Import from modularized package
 from stream_daemon.config import (
+    backend_env_names,
     get_bool_config,
     get_config,
     get_int_config,
+    get_secret,
     get_usernames,
 )
 from stream_daemon.config.preflight import enforce_required_secrets
@@ -56,6 +58,29 @@ load_dotenv()
 logger.info("Environment variables loaded")
 
 
+def _is_streaming_platform_expected(platform) -> bool:
+    """Return True if a streaming platform is explicitly enabled or configured with credentials."""
+    if get_bool_config(platform.name, 'enable', default=False):
+        return True
+    # Twitch and YouTube also start when credentials are present without *_ENABLE.
+    if platform.name == 'Twitch':
+        return bool(
+            getattr(platform, 'client_id', None)
+            and getattr(platform, 'client_secret', None)
+        )
+    if platform.name == 'YouTube':
+        return bool(
+            get_secret('YouTube', 'api_key', **backend_env_names('YouTube'))
+            and getattr(platform, 'username', None)
+        )
+    return False
+
+
+def _is_social_platform_expected(platform) -> bool:
+    """Return True if a social platform is explicitly enabled for posting."""
+    return get_bool_config(platform.name, 'enable_posting', default=False)
+
+
 # ===========================================
 # MAIN APPLICATION
 # ===========================================
@@ -85,10 +110,21 @@ def main():
     ]
     
     enabled_streaming = []
+    failed_streaming = []
     for platform in streaming_platforms:
         if platform.authenticate():
             enabled_streaming.append(platform)
-    
+        elif _is_streaming_platform_expected(platform):
+            failed_streaming.append(platform.name)
+
+    if failed_streaming:
+        logger.error(
+            "✗ Enabled streaming platform(s) failed authentication at startup: %s",
+            ", ".join(failed_streaming),
+        )
+        logger.error("   Refusing to start in degraded state; fix connectivity or credentials.")
+        sys.exit(1)
+
     if not enabled_streaming:
         logger.error("✗ No streaming platforms configured!")
         logger.error("   Enable at least one: Twitch, YouTube, or Kick")
@@ -103,10 +139,21 @@ def main():
     ]
     
     enabled_social = []
+    failed_social = []
     for platform in social_platforms:
         if platform.authenticate():
             enabled_social.append(platform)
-    
+        elif _is_social_platform_expected(platform):
+            failed_social.append(platform.name)
+
+    if failed_social:
+        logger.error(
+            "✗ Enabled social platform(s) failed authentication at startup: %s",
+            ", ".join(failed_social),
+        )
+        logger.error("   Refusing to start in degraded state; fix connectivity or credentials.")
+        sys.exit(1)
+
     if not enabled_social:
         logger.error("✗ No social platforms configured!")
         logger.error("   Enable at least one: Mastodon, Bluesky, Discord, or Matrix")
