@@ -10,14 +10,83 @@ a drunk walking a tightrope. In the dark. On fire.
 """
 
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 
+import httplib2
 from googleapiclient.discovery import build
 
 from stream_daemon.config import backend_env_names, get_config, get_secret
 from stream_daemon.platforms.base import StreamingPlatform
+from stream_daemon.utils.net import (
+    bounded_retry,
+    get_http_timeout,
+    redact_secret_from_text,
+)
 
 logger = logging.getLogger(__name__)
+
+_NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|403|404)\b")
+
+_NON_RETRYABLE_HTTPLIB2_ERRORS = tuple(
+    cls
+    for cls in (
+        getattr(httplib2, 'RelativeURIError', None),
+        getattr(httplib2, 'RedirectLimit', None),
+        getattr(httplib2, 'RedirectMissingLocation', None),
+        getattr(httplib2, 'UnimplementedDigestAuthOptionError', None),
+        getattr(httplib2, 'UnimplementedHmacDigestAuthOptionError', None),
+        getattr(httplib2, 'FailedToDecompressContent', None),
+    )
+    if isinstance(cls, type) and issubclass(cls, BaseException)
+)
+
+
+def _get_youtube_status_code(exc: Exception) -> int | None:
+    """Extract an HTTP status code from a googleapiclient HttpError-like exception."""
+    status = getattr(exc, 'status_code', None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, 'resp', None)
+    if resp is not None:
+        resp_status = getattr(resp, 'status', None)
+        if isinstance(resp_status, int):
+            return resp_status
+        if isinstance(resp_status, str) and resp_status.isdigit():
+            return int(resp_status)
+    return None
+
+
+def _is_youtube_retryable(exc: Exception) -> bool:
+    """Return True for transient timeout/OS/httplib2/5xx/429 errors, never 400/401/403/404 or quotaExceeded."""
+    error_text = str(exc)
+    content = getattr(exc, 'content', b'')
+    if isinstance(content, bytes):
+        content_text = content.decode('utf-8', errors='replace')
+    else:
+        content_text = str(content) if content else ''
+    combined = f"{error_text} {content_text}"
+    lower = combined.lower()
+
+    if 'quotaexceeded' in lower or 'dailylimitexceeded' in lower:
+        return False
+
+    status = _get_youtube_status_code(exc)
+    if status is not None:
+        if status in (400, 401, 403, 404):
+            return False
+        return status == 429 or 500 <= status < 600
+
+    if _NON_RETRYABLE_STATUS_RE.search(lower):
+        return False
+
+    if _NON_RETRYABLE_HTTPLIB2_ERRORS and isinstance(exc, _NON_RETRYABLE_HTTPLIB2_ERRORS):
+        return False
+
+    if isinstance(exc, (httplib2.ServerNotFoundError, httplib2.HttpLib2Error)):
+        return True
+
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
 
 class YouTubePlatform(StreamingPlatform):
@@ -33,9 +102,20 @@ class YouTubePlatform(StreamingPlatform):
         self.consecutive_errors = 0
         self.max_consecutive_errors = 5
         self.error_cooldown_time = None  # Track when error cooldown started
+        self.timeout = get_http_timeout()
+        self.max_attempts = 3
+
+    def _execute_request(self, request):
+        """Execute a YouTube API request with bounded jittered retries."""
+        return bounded_retry(
+            request.execute,
+            max_attempts=self.max_attempts,
+            retryable=_is_youtube_retryable,
+        )
         
     def authenticate(self) -> bool:
         """Authenticate with YouTube API with error handling."""
+        api_key = None
         try:
             api_key = get_secret('YouTube', 'api_key', **backend_env_names('YouTube'))
             self.username = get_config('YouTube', 'username')
@@ -51,7 +131,16 @@ class YouTubePlatform(StreamingPlatform):
                 logger.warning("✗ YouTube username not configured")
                 return False
                 
-            self.client = build('youtube', 'v3', developerKey=api_key)
+            self.client = bounded_retry(
+                lambda: build(
+                    'youtube',
+                    'v3',
+                    developerKey=api_key,
+                    http=httplib2.Http(timeout=self.timeout),
+                ),
+                max_attempts=self.max_attempts,
+                retryable=_is_youtube_retryable,
+            )
             
             # If channel_id not provided, look it up by username/handle
             if not self.channel_id:
@@ -65,8 +154,9 @@ class YouTubePlatform(StreamingPlatform):
             logger.info("✓ YouTube authenticated")
             return True
             
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
-            logger.error(f"✗ YouTube authentication failed: {e}")
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is sanitized
+            safe_error = redact_secret_from_text(str(e), api_key)
+            logger.error("✗ YouTube authentication failed (%s): %s", type(e).__name__, safe_error)
             self.enabled = False
             return False
     
@@ -83,13 +173,18 @@ class YouTubePlatform(StreamingPlatform):
                     forHandle=lookup_username
                 )
                 
-                response = request.execute()
+                response = self._execute_request(request)
                 if response.get('items'):
                     channel_id = response['items'][0]['id']
                     logger.info(f"✓ Resolved YouTube channel ID: {channel_id}")
                     return channel_id
-            except Exception as e:  # noqa: BLE001  # fall through to the next lookup; error is logged
-                logger.debug(f"Handle lookup failed for {lookup_username}: {e}")
+            except Exception as e:  # noqa: BLE001  # fall through to the next lookup; error is sanitized
+                logger.debug(
+                    "Handle lookup failed for %s (%s): %s",
+                    lookup_username,
+                    type(e).__name__,
+                    redact_secret_from_text(str(e)),
+                )
             
             # If handle didn't work and original didn't have @, try legacy username
             if not self.username.startswith('@'):
@@ -98,18 +193,27 @@ class YouTubePlatform(StreamingPlatform):
                         part="id",
                         forUsername=self.username
                     )
-                    response = request.execute()
+                    response = self._execute_request(request)
                     if response.get('items'):
                         channel_id = response['items'][0]['id']
                         logger.info(f"✓ Resolved YouTube channel ID: {channel_id}")
                         return channel_id
-                except Exception as e:  # noqa: BLE001  # fall through to the next lookup; error is logged
-                    logger.debug(f"Username lookup failed for {self.username}: {e}")
+                except Exception as e:  # noqa: BLE001  # fall through to the next lookup; error is sanitized
+                    logger.debug(
+                        "Username lookup failed for %s (%s): %s",
+                        self.username,
+                        type(e).__name__,
+                        redact_secret_from_text(str(e)),
+                    )
             
             return None
             
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
-            logger.error(f"Error resolving YouTube channel ID: {e}")
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is sanitized
+            logger.error(
+                "Error resolving YouTube channel ID (%s): %s",
+                type(e).__name__,
+                redact_secret_from_text(str(e)),
+            )
             return None
     
     def is_live(self, username: str | None = None) -> tuple[bool, dict | None]:
@@ -178,64 +282,67 @@ class YouTubePlatform(StreamingPlatform):
                 logger.error("No YouTube channel ID available")
                 return False, None
                 
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is sanitized
             self.consecutive_errors += 1
-            logger.error(f"Error resolving YouTube channel: {e}")
+            logger.error(
+                "Error resolving YouTube channel (%s): %s",
+                type(e).__name__,
+                redact_secret_from_text(str(e)),
+            )
             return False, None
             
         try:
             # OPTIMIZED API USAGE (3 units total vs 101 units before!)
             # Old: search().list(eventType=live) = 100 units + videos().list() = 1 unit = 101 total
-            # New: channels().list() = 1 + playlistItems().list() = 1 + videos().list() = 1 = 3 total
-            # This gives us ~33x more checks per day with the same quota!
-            #
-            # LIMITATION: Only detects streams if they are the MOST RECENT upload on the channel.
-            # If the channel uploads other content (VODs, Shorts, premieres) after going live,
-            # the stream won't be detected. This is fine for most streamers who don't upload
-            # during their streams, but may affect 24/7 channels or high-activity uploaders.
-            #
-            # For 100% reliable detection (at cost of 101 units/check), use search().list(eventType=live)
-            # See docs/platforms/streaming/youtube.md for details and alternative implementation.
+            # New: channels().list() = 1 + playlistItems().list(maxResults=5) = 1 + videos().list(id=...) = 1 = 3 total
+            # Checking the 5 most recent uploads in one batched videos().list() call keeps
+            # quota usage at 3 units while ensuring Shorts or scheduled uploads do not hide
+            # an active livestream.
             
             # Step 1: Get channel's uploads playlist (1 unit)
-            # This checks the channel's current live broadcast
             request = self.client.channels().list(
                 part="contentDetails",
                 id=channel_id_to_check
             )
-            response = request.execute()
+            response = self._execute_request(request)
             
             if not response.get('items'):
                 logger.debug(f"No YouTube channel found for ID: {channel_id_to_check}")
                 return False, None
             
-            # Step 2: Get the most recent video from uploads playlist (1 unit)
-            # If they're live, their livestream will be the most recent upload
+            # Step 2: Get the 5 most recent videos from uploads playlist (1 unit)
             uploads_playlist_id = response['items'][0]['contentDetails']['relatedPlaylists']['uploads']
             
-            # Get the most recent upload (1 unit)
             playlist_request = self.client.playlistItems().list(
                 part="snippet",
                 playlistId=uploads_playlist_id,
-                maxResults=1
+                maxResults=5
             )
-            playlist_response = playlist_request.execute()
+            playlist_response = self._execute_request(playlist_request)
             
-            if not playlist_response.get('items'):
+            playlist_items = playlist_response.get('items') or []
+            if not playlist_items:
                 logger.debug("No uploads found for YouTube channel")
                 return False, None
             
-            video_id = playlist_response['items'][0]['snippet']['resourceId']['videoId']
+            video_ids = []
+            for item in playlist_items:
+                vid = item.get('snippet', {}).get('resourceId', {}).get('videoId')
+                if vid and vid not in video_ids:
+                    video_ids.append(vid)
             
-            # Step 3: Check if this video is currently live (1 unit)
+            if not video_ids:
+                logger.debug("No video IDs found in YouTube uploads playlist")
+                return False, None
+            
+            # Step 3: Check all candidate videos in one call (1 unit total)
             video_request = self.client.videos().list(
                 part="liveStreamingDetails,snippet",
-                id=video_id
+                id=",".join(video_ids)
             )
-            video_response = video_request.execute()
+            video_response = self._execute_request(video_request)
             
-            if video_response.get('items'):
-                video_data = video_response['items'][0]
+            for video_data in video_response.get('items') or []:
                 snippet = video_data.get('snippet', {})
                 
                 # Check liveBroadcastContent flag for explicit live status
@@ -245,25 +352,22 @@ class YouTubePlatform(StreamingPlatform):
                 live_broadcast_content = snippet.get('liveBroadcastContent', 'none')
                 
                 if live_broadcast_content != 'live':
-                    # Not currently live (could be upcoming or regular video)
-                    logger.debug(f"YouTube video is not live (liveBroadcastContent: {live_broadcast_content})")
-                    return False, None
+                    continue
                 
                 # Double-check with liveStreamingDetails (has actualEndTime = stream ended)
                 live_details = video_data.get('liveStreamingDetails')
                 if not live_details or live_details.get('actualEndTime'):
                     logger.debug("YouTube video marked as live but has no streaming details or already ended")
-                    return False, None
+                    continue
                 
                 # Safe field access with defaults
-                snippet = video_data.get('snippet', {})
                 title = snippet.get('title', 'Untitled Stream')
                 thumbnails = snippet.get('thumbnails', {})
                 thumbnail_url = thumbnails.get('high', {}).get('url') or thumbnails.get('medium', {}).get('url')
                 
                 # Get concurrent viewers if available
                 viewer_count = live_details.get('concurrentViewers')
-                if viewer_count:
+                if viewer_count is not None:
                     try:
                         viewer_count = int(viewer_count)
                     except (ValueError, TypeError):
@@ -279,16 +383,25 @@ class YouTubePlatform(StreamingPlatform):
                 # Reset error counter on success
                 self.consecutive_errors = 0
                 return True, stream_data
-                
+            
+            self.consecutive_errors = 0
             return False, None
             
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is sanitized
             # Check if it's a quota exceeded error
             self.consecutive_errors += 1
             error_str = str(e)
+            content = getattr(e, 'content', b'')
+            content_text = (
+                content.decode('utf-8', errors='replace')
+                if isinstance(content, bytes)
+                else str(content or '')
+            )
+            combined_error = f"{error_str} {content_text}"
+            safe_error = redact_secret_from_text(error_str)
             error_type = type(e).__name__
             
-            if 'quotaExceeded' in error_str or 'quota' in error_str.lower():
+            if 'quotaExceeded' in combined_error or 'quota' in combined_error.lower():
                 if not self.quota_exceeded:
                     # First time hitting quota limit
                     self.quota_exceeded = True
@@ -301,8 +414,8 @@ class YouTubePlatform(StreamingPlatform):
                 else:
                     logger.debug("YouTube quota still exceeded (cooldown active)")
             else:
-                # Enhanced error logging with error type and details
-                logger.error(f"⚠ Error checking YouTube ({error_type}): {e}")
+                # Enhanced error logging with error type and sanitized details
+                logger.error("⚠ Error checking YouTube (%s): %s", error_type, safe_error)
                 logger.error(f"   Consecutive errors: {self.consecutive_errors}/{self.max_consecutive_errors}")
                 
                 # Provide specific guidance based on error type
@@ -335,7 +448,7 @@ class YouTubePlatform(StreamingPlatform):
                 forHandle=lookup_username
             )
             
-            response = request.execute()
+            response = self._execute_request(request)
             if response.get('items'):
                 channel_id = response['items'][0]['id']
                 logger.debug(f"✓ Resolved YouTube channel ID for {username}: {channel_id}")
@@ -347,13 +460,18 @@ class YouTubePlatform(StreamingPlatform):
                     part="id",
                     forUsername=username
                 )
-                response = request.execute()
+                response = self._execute_request(request)
                 if response.get('items'):
                     channel_id = response['items'][0]['id']
                     logger.debug(f"✓ Resolved YouTube channel ID for {username}: {channel_id}")
                     return channel_id
             
             return None
-        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is logged
-            logger.warning(f"Error resolving YouTube channel ID for {username}: {e}")
+        except Exception as e:  # noqa: BLE001  # keep the daemon alive; error is sanitized
+            logger.warning(
+                "Error resolving YouTube channel ID for %s (%s): %s",
+                username,
+                type(e).__name__,
+                redact_secret_from_text(str(e)),
+            )
             return None
