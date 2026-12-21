@@ -22,9 +22,56 @@ logger = logging.getLogger(__name__)
 
 _NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|403|404)\b")
 
+try:
+    from twitchAPI.type import TwitchBackendException as _TwitchBackendException
+except ImportError:  # pragma: no cover
+    _TwitchBackendException = None
+
+try:
+    import aiohttp as _aiohttp
+except ImportError:  # pragma: no cover
+    _aiohttp = None
+
+
+def _collect_exception_types(module, names: tuple[str, ...]) -> tuple[type[BaseException], ...]:
+    if module is None:
+        return ()
+    return tuple(
+        cls
+        for name in names
+        if isinstance((cls := getattr(module, name, None)), type)
+        and issubclass(cls, BaseException)
+    )
+
+
+_AIOHTTP_NON_RETRYABLE_ERRORS = _collect_exception_types(
+    _aiohttp,
+    ('ClientConnectorCertificateError', 'ClientConnectorSSLError'),
+)
+_AIOHTTP_RETRYABLE_ERRORS = _collect_exception_types(
+    _aiohttp,
+    (
+        'ServerDisconnectedError',
+        'ServerConnectionError',
+        'ClientPayloadError',
+        'ClientConnectionError',
+    ),
+)
+_NON_RETRYABLE_TYPE_NAMES = frozenset({
+    'ClientConnectorCertificateError',
+    'ClientConnectorSSLError',
+})
+_TRANSIENT_TYPE_NAMES = frozenset({
+    'TwitchBackendException',
+    'ServerDisconnectedError',
+    'ServerConnectionError',
+    'ClientPayloadError',
+    'ClientConnectionError',
+})
+
 
 def _is_twitch_retryable(exc: Exception) -> bool:
-    """Return True only for transient network/timeout errors, never 401/403/404."""
+    """Return True only for transient network/timeout/backend errors, never 401/403/404 or TLS cert errors."""
     status = getattr(exc, 'status', None) or getattr(exc, 'code', None)
     if status in (400, 401, 403, 404):
         return False
@@ -36,6 +83,22 @@ def _is_twitch_retryable(exc: Exception) -> bool:
         marker in error_lower for marker in ('unauthorized', 'forbidden', 'not found')
     ):
         return False
+
+    if _AIOHTTP_NON_RETRYABLE_ERRORS and isinstance(exc, _AIOHTTP_NON_RETRYABLE_ERRORS):
+        return False
+
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    if mro_names & _NON_RETRYABLE_TYPE_NAMES:
+        return False
+
+    if _TwitchBackendException is not None and isinstance(exc, _TwitchBackendException):
+        return True
+
+    if _AIOHTTP_RETRYABLE_ERRORS and isinstance(exc, _AIOHTTP_RETRYABLE_ERRORS):
+        return True
+
+    if mro_names & _TRANSIENT_TYPE_NAMES:
+        return True
 
     return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 

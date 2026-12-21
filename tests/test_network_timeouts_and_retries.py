@@ -66,25 +66,65 @@ class TestTimeoutSettingsAndRedaction:
 
     def test_get_post_timeout_default_and_env(self, monkeypatch):
         monkeypatch.delenv("SETTINGS_POST_TIMEOUT", raising=False)
+        monkeypatch.delenv("POST_TIMEOUT", raising=False)
+        monkeypatch.delenv("DOPPLER_TOKEN", raising=False)
         assert net.get_post_timeout() == net.DEFAULT_POST_TIMEOUT == 60.0
 
         monkeypatch.setenv("SETTINGS_POST_TIMEOUT", "45")
         assert net.get_post_timeout() == 45.0
 
-    def test_redact_secret_from_text_strips_keys_and_query_strings(self):
+    def test_timeout_settings_support_doppler_get_config_and_avoid_bare_shadowing(
+        self, monkeypatch
+    ):
+        import stream_daemon.config as sd_config
+
+        # When DOPPLER_TOKEN is set, Doppler get_config overrides local env.
+        monkeypatch.setenv("DOPPLER_TOKEN", "dp.st.test.token")
+        monkeypatch.setenv("SETTINGS_HTTP_TIMEOUT", "12")
+        monkeypatch.setattr(
+            sd_config,
+            "get_config",
+            lambda section, key, default=None: {
+                ("Settings", "http_timeout"): "33",
+                ("Settings", "post_timeout"): "75",
+            }.get((section, key), default),
+        )
+        assert net.get_http_timeout() == 33.0
+        assert net.get_post_timeout() == 75.0
+
+        # Without DOPPLER_TOKEN, explicit SETTINGS_HTTP_TIMEOUT is not shadowed by bare HTTP_TIMEOUT.
+        monkeypatch.delenv("DOPPLER_TOKEN", raising=False)
+        monkeypatch.setenv("HTTP_TIMEOUT", "99")
+        monkeypatch.setenv("SETTINGS_HTTP_TIMEOUT", "20")
+        assert net.get_http_timeout() == 20.0
+
+    def test_redact_secret_from_text_strips_keys_bearer_and_query_strings(self):
         raw_key = "AIzaSyFakeKeyValue1234567890abcd"
         raw_secret = "super-secret-twitch-val"
         msg = (
             f"HttpError 500 requesting https://youtube.googleapis.com/youtube/v3/videos"
             f"?part=snippet&id=abc&key={raw_key}&alt=json\n"
+            f"developerKey=dev-key-secret-42 Authorization: Bearer eyJhbGciOi.payload.sig "
             f"secret={raw_secret} token=tok123"
         )
         sanitized = net.redact_secret_from_text(msg, raw_key, raw_secret)
         assert raw_key not in sanitized
         assert raw_secret not in sanitized
         assert "key=" not in sanitized
+        assert "dev-key-secret-42" not in sanitized
+        assert "developerKey=[REDACTED]" in sanitized
+        assert "eyJhbGciOi.payload.sig" not in sanitized
+        assert "Bearer [REDACTED]" in sanitized
         assert "tok123" not in sanitized
         assert "\n" not in sanitized
+
+    def test_redact_query_regex_is_linear_on_repeated_question_marks(self):
+        payload = "?" * 20000 + "not_a_key=1"
+        started = time.monotonic()
+        result = net.redact_secret_from_text(payload)
+        elapsed = time.monotonic() - started
+        assert result == payload
+        assert elapsed < 0.5
 
 
 class TestBoundedRetry:
@@ -324,6 +364,109 @@ class TestTwitchTimeoutsAndRetries:
         assert sleeps == []
         assert secret not in caplog.text
 
+    def test_authenticate_times_out_when_twitch_hangs(self, monkeypatch, caplog):
+        sleeps: list[float] = []
+        monkeypatch.setattr(net.time, "sleep", sleeps.append)
+
+        secret = "twitch-hang-secret-888"
+        monkeypatch.setattr(
+            twitch_module,
+            "get_secret",
+            lambda section, key, **kw: "cid-123" if key == "client_id" else secret,
+        )
+
+        attempts = 0
+
+        async def hanging_twitch(client_id, client_secret):
+            nonlocal attempts
+            attempts += 1
+            await asyncio.sleep(0.5)
+
+        monkeypatch.setattr(twitch_module, "Twitch", hanging_twitch)
+
+        platform = twitch_module.TwitchPlatform()
+        platform.timeout = 0.03
+
+        started = time.monotonic()
+        with caplog.at_level(logging.ERROR, logger=twitch_module.__name__):
+            result = platform.authenticate()
+        elapsed = time.monotonic() - started
+
+        assert result is False
+        assert platform.enabled is False
+        assert attempts == 3
+        assert len(sleeps) == 2
+        assert elapsed < 0.5
+        assert "TimeoutError" in caplog.text
+        assert secret not in caplog.text
+
+    def test_retries_on_twitch_backend_and_aiohttp_disconnect_but_not_tls_cert_error(
+        self, monkeypatch
+    ):
+        sleeps: list[float] = []
+        monkeypatch.setattr(net.time, "sleep", sleeps.append)
+
+        class TwitchBackendException(Exception):
+            pass
+
+        class ServerDisconnectedError(Exception):
+            pass
+
+        class ClientConnectorCertificateError(OSError):
+            pass
+
+        platform = twitch_module.TwitchPlatform()
+        platform.enabled = True
+        platform.client_id = "cid"
+        platform.client_secret = "sec"
+        platform.timeout = 1.0
+
+        attempts = 0
+
+        class OkClient:
+            async def get_users(self, logins):
+                yield SimpleNamespace(id="u1")
+
+            async def get_streams(self, user_id):
+                if False:
+                    yield None
+
+            async def close(self):
+                return None
+
+        async def flaky_factory(client_id, client_secret):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TwitchBackendException("twitch 500 backend error")
+            if attempts == 2:
+                raise ServerDisconnectedError("server closed connection")
+            return OkClient()
+
+        monkeypatch.setattr(twitch_module, "Twitch", flaky_factory)
+
+        is_live, data = platform.is_live("streamer")
+        assert is_live is False
+        assert data is None
+        assert attempts == 3
+        assert len(sleeps) == 2
+
+        # TLS certificate errors must never be retried even though they inherit from OSError.
+        sleeps.clear()
+        cert_attempts = 0
+
+        async def cert_fail_factory(client_id, client_secret):
+            nonlocal cert_attempts
+            cert_attempts += 1
+            raise ClientConnectorCertificateError("bad cert")
+
+        monkeypatch.setattr(twitch_module, "Twitch", cert_fail_factory)
+        is_live, data = platform.is_live("streamer")
+        assert is_live is False
+        assert data is None
+        assert cert_attempts == 1
+        assert sleeps == []
+
 
 class TestYouTubeTimeoutsRetriesAndMaxResults:
     """YouTube httplib2 timeout wiring, retry rules, maxResults=5, and API key redaction."""
@@ -423,9 +566,15 @@ class TestYouTubeTimeoutsRetriesAndMaxResults:
             _FakeHttpError(503, "HttpError 503 backendError"),
             _FakeHttpError(429, "HttpError 429 tooManyRequests"),
             TimeoutError("socket timed out"),
+            httplib2.ServerNotFoundError(
+                "Unable to find the server at youtube.googleapis.com"
+            ),
+            httplib2.HttpLib2Error("transient httplib2 transport failure"),
         ],
     )
-    def test_retries_on_503_429_and_timeout(self, monkeypatch, transient_exc):
+    def test_retries_on_503_429_timeout_and_httplib2_transient(
+        self, monkeypatch, transient_exc
+    ):
         sleeps: list[float] = []
         monkeypatch.setattr(net.time, "sleep", sleeps.append)
 
@@ -471,6 +620,35 @@ class TestYouTubeTimeoutsRetriesAndMaxResults:
         assert channel_attempts == 2
         assert len(sleeps) == 1
         assert platform.consecutive_errors == 0
+
+    def test_no_retry_on_permanent_httplib2_client_errors(self, monkeypatch):
+        sleeps: list[float] = []
+        monkeypatch.setattr(net.time, "sleep", sleeps.append)
+
+        platform = youtube_module.YouTubePlatform()
+        platform.enabled = True
+        platform.channel_id = "UC123"
+        platform.username = "@tester"
+
+        exec_calls = 0
+
+        def fail_relative_uri():
+            nonlocal exec_calls
+            exec_calls += 1
+            raise httplib2.RelativeURIError("relative URI not allowed")
+
+        fake_client = MagicMock()
+        fake_client.channels.return_value.list.return_value.execute.side_effect = (
+            fail_relative_uri
+        )
+        platform.client = fake_client
+
+        is_live, data = platform.is_live()
+
+        assert is_live is False
+        assert data is None
+        assert exec_calls == 1
+        assert sleeps == []
 
     def test_max_results_5_finds_live_stream_at_index_2_behind_short(self, monkeypatch):
         sleeps: list[float] = []

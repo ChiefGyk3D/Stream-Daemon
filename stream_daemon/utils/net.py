@@ -24,14 +24,52 @@ MAX_POST_TIMEOUT: float = 600.0
 _JITTER_RNG = random.SystemRandom()
 
 # Strip entire query strings containing key= (e.g. Google API URLs in HttpError).
-_QUERY_WITH_KEY_RE = re.compile(r"\?[^\s'\"<>]*\bkey=[^\s'\"<>]*", re.IGNORECASE)
-# Catch standalone or non-URL key=/api_key=/client_secret=/access_token= assignments.
+# Exclude '?' from the first class so matching stays strictly O(n) (no CWE-1333 backtracking).
+_QUERY_WITH_KEY_RE = re.compile(r"\?[^\s'\"<>?]*\bkey=[^\s'\"<>]*", re.IGNORECASE)
+# Catch standalone or non-URL secret assignments (including developerKey=).
 _SECRET_ASSIGN_RE = re.compile(
-    r"(\b(?:key|api_key|client_secret|access_token|token)=)[^\s&'\"<>]+",
+    r"(\b(?:key|api_key|developerKey|client_secret|access_token|token)=)[^\s&'\"<>]+",
     re.IGNORECASE,
 )
+# Catch Authorization Bearer tokens without spanning newlines.
+_BEARER_TOKEN_RE = re.compile(r"(\bBearer[ \t]+)[^\s'\"<>]+", re.IGNORECASE)
 # Defense-in-depth for Google API key literals.
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+
+
+def _read_setting_raw(
+    env_var: str,
+    *,
+    config_section: str | None = None,
+    config_key: str | None = None,
+) -> str | None:
+    """Read a timeout setting via Doppler/config with explicit env_var support.
+
+    Priority matches Stream-Daemon config rules:
+    1. Doppler (via get_config) when DOPPLER_TOKEN is set.
+    2. Explicit sectioned env var (e.g. SETTINGS_HTTP_TIMEOUT).
+    3. get_config(config_section, config_key) fallback.
+    """
+    env_val = os.getenv(env_var)
+    if env_val is not None and env_val.strip() and not os.getenv("DOPPLER_TOKEN"):
+        return env_val
+
+    if config_section and config_key:
+        try:
+            from stream_daemon.config import get_config
+
+            value = get_config(config_section, config_key)
+            if value is not None and str(value).strip():
+                return str(value)
+        except Exception as exc:  # noqa: BLE001  # keep net.py usable if config backend is unavailable
+            logger.debug(
+                "Config lookup for %s.%s unavailable (%s); falling back to env",
+                config_section,
+                config_key,
+                type(exc).__name__,
+            )
+
+    return env_val
 
 
 def get_timeout_setting(
@@ -40,13 +78,19 @@ def get_timeout_setting(
     *,
     min_value: float = MIN_HTTP_TIMEOUT,
     max_value: float = MAX_HTTP_TIMEOUT,
+    config_section: str | None = None,
+    config_key: str | None = None,
 ) -> float:
-    """Read a bounded positive float timeout from an environment variable.
+    """Read a bounded positive float timeout from Doppler/config or environment.
 
     Non-numeric, non-finite, or non-positive values fall back to default.
     Positive values outside [min_value, max_value] are clamped to that range.
     """
-    raw = os.getenv(env_var)
+    raw = _read_setting_raw(
+        env_var,
+        config_section=config_section,
+        config_key=config_key,
+    )
     if raw is None or not raw.strip():
         return default
 
@@ -105,6 +149,8 @@ def get_http_timeout(
         default,
         min_value=min_value,
         max_value=max_value,
+        config_section="Settings",
+        config_key="http_timeout",
     )
 
 
@@ -120,17 +166,20 @@ def get_post_timeout(
         default,
         min_value=min_value,
         max_value=max_value,
+        config_section="Settings",
+        config_key="post_timeout",
     )
 
 
 def redact_secret_from_text(text: str, *secrets: str | None) -> str:
-    """Remove raw secrets, key= query strings, and control newlines from log text."""
+    """Remove raw secrets, key= query strings, Bearer tokens, and control newlines."""
     sanitized = str(text)
     for secret in secrets:
         if secret:
             sanitized = sanitized.replace(secret, "[REDACTED]")
     sanitized = _QUERY_WITH_KEY_RE.sub("?[REDACTED]", sanitized)
     sanitized = _SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", sanitized)
     sanitized = _GOOGLE_API_KEY_RE.sub("[REDACTED]", sanitized)
     return sanitized.replace("\r", " ").replace("\n", " ")
 

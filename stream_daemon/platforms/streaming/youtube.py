@@ -28,6 +28,19 @@ logger = logging.getLogger(__name__)
 
 _NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|403|404)\b")
 
+_NON_RETRYABLE_HTTPLIB2_ERRORS = tuple(
+    cls
+    for cls in (
+        getattr(httplib2, 'RelativeURIError', None),
+        getattr(httplib2, 'RedirectLimit', None),
+        getattr(httplib2, 'RedirectMissingLocation', None),
+        getattr(httplib2, 'UnimplementedDigestAuthOptionError', None),
+        getattr(httplib2, 'UnimplementedHmacDigestAuthOptionError', None),
+        getattr(httplib2, 'FailedToDecompressContent', None),
+    )
+    if isinstance(cls, type) and issubclass(cls, BaseException)
+)
+
 
 def _get_youtube_status_code(exc: Exception) -> int | None:
     """Extract an HTTP status code from a googleapiclient HttpError-like exception."""
@@ -45,7 +58,7 @@ def _get_youtube_status_code(exc: Exception) -> int | None:
 
 
 def _is_youtube_retryable(exc: Exception) -> bool:
-    """Return True for transient timeout/OS/5xx/429 errors, never 400/401/403/404 or quotaExceeded."""
+    """Return True for transient timeout/OS/httplib2/5xx/429 errors, never 400/401/403/404 or quotaExceeded."""
     error_text = str(exc)
     content = getattr(exc, 'content', b'')
     if isinstance(content, bytes):
@@ -66,6 +79,12 @@ def _is_youtube_retryable(exc: Exception) -> bool:
 
     if _NON_RETRYABLE_STATUS_RE.search(lower):
         return False
+
+    if _NON_RETRYABLE_HTTPLIB2_ERRORS and isinstance(exc, _NON_RETRYABLE_HTTPLIB2_ERRORS):
+        return False
+
+    if isinstance(exc, (httplib2.ServerNotFoundError, httplib2.HttpLib2Error)):
+        return True
 
     return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
