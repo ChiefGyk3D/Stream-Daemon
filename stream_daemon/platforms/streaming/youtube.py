@@ -14,7 +14,12 @@ from datetime import UTC, datetime, timedelta
 
 from googleapiclient.discovery import build
 
-from stream_daemon.config import backend_env_names, get_config, get_secret
+from stream_daemon.config import (
+    backend_env_names,
+    get_bool_config,
+    get_config,
+    get_secret,
+)
 from stream_daemon.platforms.base import StreamingPlatform
 
 logger = logging.getLogger(__name__)
@@ -36,6 +41,11 @@ class YouTubePlatform(StreamingPlatform):
         
     def authenticate(self) -> bool:
         """Authenticate with YouTube API with error handling."""
+        enable_raw = get_config('YouTube', 'enable')
+        if enable_raw is not None and not get_bool_config('YouTube', 'enable', default=False):
+            self.enabled = False
+            return False
+
         try:
             api_key = get_secret('YouTube', 'api_key', **backend_env_names('YouTube'))
             self.username = get_config('YouTube', 'username')
