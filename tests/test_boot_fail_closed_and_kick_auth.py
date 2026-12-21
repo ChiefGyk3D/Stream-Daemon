@@ -593,6 +593,10 @@ class TestMainStartupFailClosed:
 class TestKickAuthenticationAndRefresh:
     """KickPlatform auth fail-closed, 401 token refresh, and _check_public error tracking."""
 
+    @pytest.fixture(autouse=True)
+    def no_retry_sleep(self, monkeypatch):
+        monkeypatch.setattr("stream_daemon.utils.net.time.sleep", lambda _delay: None)
+
     def test_kick_authenticate_refuses_public_fallback_when_doppler_failed(
         self, monkeypatch, caplog
     ):
@@ -887,6 +891,7 @@ class TestKickAuthenticationAndRefresh:
         platform.enabled = True
         platform.use_auth = True
         platform.access_token = "valid-token"
+        platform.max_attempts = 1
 
         auth_calls = []
         public_calls = []
@@ -1029,6 +1034,7 @@ class TestKickAuthenticationAndRefresh:
         platform.enabled = True
         platform.use_auth = True
         platform.access_token = "valid-token"
+        platform.max_attempts = 1
 
         status = StreamStatus(
             platform_name="Kick",

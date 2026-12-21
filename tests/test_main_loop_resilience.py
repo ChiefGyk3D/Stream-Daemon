@@ -954,6 +954,7 @@ class TestAdapterFailurePropagation:
     """Caught adapter errors propagate via last_check_failed to health and backoff."""
 
     def test_twitch_adapter_sets_and_clears_last_check_failed(self, monkeypatch):
+        monkeypatch.setattr("stream_daemon.utils.net.time.sleep", lambda _delay: None)
         platform = TwitchPlatform()
         platform.enabled = True
         platform.client_id = "test_client"

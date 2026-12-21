@@ -45,7 +45,7 @@ from stream_daemon.platforms.streaming import (
     TwitchPlatform,
     YouTubePlatform,
 )
-from stream_daemon.publisher import post_to_social_async
+from stream_daemon.publisher import post_to_social_async, reconcile_late_results
 from stream_daemon.utils import parse_sectioned_message_file
 
 # Configure logging to use local timezone instead of UTC
@@ -234,6 +234,20 @@ def _poll_stream_status(platform, status: StreamStatus) -> bool:
         )
         return False
     return status.update(is_live, stream_data)
+
+
+def _reconcile_late_social_posts(
+    last_live_post_ids: dict[str, str],
+    stream_statuses: dict[str, StreamStatus],
+) -> dict[str, str]:
+    """Drain any post-timeout live publish IDs into daemon state."""
+    reconciled = reconcile_late_results(last_live_post_ids, stream_statuses)
+    if reconciled:
+        logger.info(
+            "✓ Reconciled late social post IDs for: %s",
+            ", ".join(sorted(reconciled)),
+        )
+    return reconciled
 
 
 # ===========================================
@@ -509,6 +523,7 @@ def main(stop_event: threading.Event | None = None):
             try:
                 logger.info("🔍 Checking streams...")
                 health.record_event('last_check')
+                _reconcile_late_social_posts(last_live_post_ids, stream_statuses)
 
                 # Collect platforms that just went live or offline in this check cycle
                 platforms_went_live = []
@@ -727,6 +742,7 @@ def main(stop_event: threading.Event | None = None):
                 # ================================================================
                 # HANDLE PLATFORMS THAT WENT OFFLINE
                 # ================================================================
+                _reconcile_late_social_posts(last_live_post_ids, stream_statuses)
                 if platforms_went_offline and end_threading_mode != 'disabled' and not stop_event.is_set():
 
                     if end_threading_mode == 'single_when_all_end':
