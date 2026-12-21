@@ -28,17 +28,19 @@ Image=ghcr.io/chiefgyk3d/stream-daemon:latest
 ContainerName=stream-daemon
 UserNS=keep-id:uid=1000,gid=1000
 EnvironmentFile=%h/.config/stream-daemon/stream-daemon.env
+# Note: Environment= overrides EnvironmentFile=. Edit or remove these lines if
+# you customize TZ or HEALTH_PORT inside stream-daemon.env.
 Environment=TZ=UTC
 Environment=HEALTH_PORT=8080
 LogDriver=journald
 NoNewPrivileges=true
 DropCapability=ALL
-HealthCmd=["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"]
+HealthCmd=["python", "-c", "import os,urllib.request;port=os.getenv('HEALTH_PORT') or '8080';urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4)"]
 HealthInterval=60s
 HealthTimeout=5s
 HealthStartPeriod=30s
 HealthRetries=3
-HealthOnFailure=restart
+HealthOnFailure=kill
 
 [Service]
 Restart=on-failure

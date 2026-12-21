@@ -140,13 +140,15 @@ def test_compose_drops_etc_timezone_and_sets_tz_and_health_port() -> None:
     assert str(env["HEALTH_PORT"]) == "8080"
 
 
-def test_compose_uses_journald_logging() -> None:
-    """Compose example defaults to journald logging with no unsupported max-file option."""
+def test_compose_omits_active_logging_and_documents_variants() -> None:
+    """Compose example omits an active logging block and documents both variants."""
     data = _load_compose()
     service = data["services"]["stream-daemon"]
-    logging_cfg = service["logging"]
-    assert logging_cfg["driver"] == "journald"
-    assert "max-file" not in (logging_cfg.get("options") or {})
+    assert "logging" not in service
+
+    text = COMPOSE_FILE.read_text(encoding="utf-8")
+    assert '#   driver: "journald"' in text
+    assert '#   driver: "json-file"' in text
 
 
 def test_compose_defines_healthz_healthcheck() -> None:
@@ -203,12 +205,14 @@ def test_quadlet_unit_structure_and_hardening() -> None:
     assert ("HealthTimeout", "5s") in container_pairs
     assert ("HealthStartPeriod", "30s") in container_pairs
     assert ("HealthRetries", "3") in container_pairs
-    assert ("HealthOnFailure", "restart") in container_pairs
+    assert ("HealthOnFailure", "kill") in container_pairs
 
     health_cmds = [v for k, v in container_pairs if k == "HealthCmd"]
     assert len(health_cmds) == 1
     assert "urllib.request" in health_cmds[0]
-    assert "127.0.0.1:8080/healthz" in health_cmds[0]
+    assert "HEALTH_PORT" in health_cmds[0]
+    assert "127.0.0.1" in health_cmds[0]
+    assert "/healthz" in health_cmds[0]
 
     service_pairs = sections["Service"]
     assert ("Restart", "on-failure") in service_pairs

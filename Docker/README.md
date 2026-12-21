@@ -268,7 +268,7 @@ podman compose up -d
 
 Notes for rootless Podman Compose:
 - Timezone defaults to `TZ=UTC` in `environment:` (no `/etc/timezone` bind mount, which fails on minimal or non-Debian hosts).
-- Logs stream to `journald` and `Docker/Dockerfile` sets `PYTHONUNBUFFERED=1` so output appears immediately in `podman logs` and `journalctl`.
+- Logs omit an active `logging:` block so Podman defaults to `journald` and Docker uses its host default (commented `journald` and `json-file` variants are included in the file), and `Docker/Dockerfile` sets `PYTHONUNBUFFERED=1` so output appears immediately in `podman logs` and `journalctl`.
 - `HEALTH_PORT=8080` is enabled by default with a loopback `/healthz` health check.
 - If you mount writable host paths, uncomment `userns_mode: "keep-id:uid=1000,gid=1000"` so container UID/GID 1000 maps to your host user. On SELinux hosts, append `:ro,Z` to custom local file mounts (never relabel `/etc/localtime`).
 

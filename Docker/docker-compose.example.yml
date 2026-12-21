@@ -127,9 +127,14 @@ services:
     #   - ./custom_messages.txt:/app/messages.txt:ro
     #   - ./custom_end_messages.txt:/app/end_messages.txt:ro
     
-    # Logging configuration (journald works natively in Podman and systemd Docker hosts)
-    logging:
-      driver: "journald"
+    # Optional: Logging configuration
+    # Omitted by default so Docker uses the host default (works on Docker Desktop,
+    # WSL2, Alpine, and Linux) and Podman uses its native journald default.
+    #
+    # Podman / systemd Linux hosts (journald, no max-file option):
+    # logging:
+    #   driver: "journald"
+    #
     # Docker-only alternative (Podman does not support json-file max-file rotation):
     # logging:
     #   driver: "json-file"
