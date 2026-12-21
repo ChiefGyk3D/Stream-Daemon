@@ -387,6 +387,89 @@ class TestGracefulShutdown:
         health_server.shutdown.assert_called_once()
         health_server.server_close.assert_called_once()
 
+    def test_sigterm_during_startup_auth_exits_zero_and_restores_handlers(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        poll_called: list[str] = []
+
+        class _SigtermDuringAuthPlatform(_FakeStreamingPlatform):
+            def authenticate(self) -> bool:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return True
+
+        twitch = _SigtermDuringAuthPlatform(
+            "Twitch",
+            enabled=True,
+            is_live_fn=lambda u: poll_called.append(u) or (False, None),
+        )
+        health_server = MagicMock()
+        _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            health_server=health_server,
+        )
+
+        prior_sigterm = signal.getsignal(signal.SIGTERM)
+        prior_sigint = signal.getsignal(signal.SIGINT)
+        stop_event = threading.Event()
+
+        with caplog.at_level(logging.INFO), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert stop_event.is_set() is True
+        assert poll_called == []
+        assert "SIGTERM" in caplog.text
+        assert "stopped cleanly" in caplog.text
+        assert signal.getsignal(signal.SIGTERM) == prior_sigterm
+        assert signal.getsignal(signal.SIGINT) == prior_sigint
+
+    def test_sigterm_after_health_server_start_stops_server_before_poll(
+        self, monkeypatch, caplog
+    ):
+        module = _load_main_module(monkeypatch)
+        poll_called: list[str] = []
+
+        twitch = _FakeStreamingPlatform(
+            "Twitch",
+            enabled=True,
+            is_live_fn=lambda u: poll_called.append(u) or (False, None),
+        )
+        health_server = MagicMock()
+        _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            health_server=health_server,
+        )
+
+        def _sigterm_during_message_load(_path):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return {"DEFAULT": ["Going live!"]}
+
+        monkeypatch.setattr(
+            module, "parse_sectioned_message_file", _sigterm_during_message_load
+        )
+
+        prior_sigterm = signal.getsignal(signal.SIGTERM)
+        prior_sigint = signal.getsignal(signal.SIGINT)
+        stop_event = threading.Event()
+
+        with caplog.at_level(logging.INFO), pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert stop_event.is_set() is True
+        assert poll_called == []
+        assert "SIGTERM" in caplog.text
+        assert "stopped cleanly" in caplog.text
+        health_server.shutdown.assert_called_once()
+        health_server.server_close.assert_called_once()
+        assert signal.getsignal(signal.SIGTERM) == prior_sigterm
+        assert signal.getsignal(signal.SIGINT) == prior_sigint
+
 
 class TestPerPlatformIsolation:
     """An exception in one platform check must not abort remaining platforms."""
@@ -451,6 +534,63 @@ class TestPerPlatformIsolation:
             "error": "RuntimeError",
         }
         assert secret_leak not in str(snap)
+
+    def test_persistent_single_platform_failure_marks_unhealthy_and_recovers(
+        self, monkeypatch
+    ):
+        module = _load_main_module(monkeypatch)
+        monkeypatch.setenv("SETTINGS_CHECK_INTERVAL", "1")
+        monkeypatch.setenv("SETTINGS_MAX_CONSECUTIVE_ERRORS", "3")
+
+        # Cycles 1-3: Twitch fails while YouTube succeeds (Twitch flips unhealthy on cycle 3).
+        # Cycle 4: Twitch succeeds again -> health recovers to True.
+        twitch_outcomes = iter([False, False, False, True])
+        youtube_checks: list[int] = []
+        health_history: list[bool] = []
+        created_health: list[HealthState] = []
+
+        def _twitch_check(_username):
+            if not next(twitch_outcomes):
+                raise RuntimeError("twitch persistently failing")
+            return False, None
+
+        def _youtube_check(_username):
+            youtube_checks.append(1)
+            return False, None
+
+        twitch = _FakeStreamingPlatform(
+            "Twitch", enabled=True, is_live_fn=_twitch_check
+        )
+        youtube = _FakeStreamingPlatform(
+            "YouTube", enabled=True, is_live_fn=_youtube_check
+        )
+
+        created_health = _wire_main_harness(
+            monkeypatch,
+            module,
+            twitch=twitch,
+            youtube=youtube,
+            usernames={"Twitch": ["alice"], "YouTube": ["bob"]},
+        )
+
+        def _on_wait(_timeout, ev):
+            health_history.append(created_health[0].is_healthy())
+            if len(health_history) >= 4:
+                ev.set()
+
+        stop_event = _RecordingStopEvent(on_wait=_on_wait)
+
+        with pytest.raises(SystemExit) as exc:
+            module.main(stop_event=stop_event)
+
+        assert exc.value.code == 0
+        assert len(youtube_checks) == 4
+        # Healthy on cycles 1 and 2 (< threshold 3), unhealthy on cycle 3, recovered on cycle 4.
+        assert health_history == [True, True, False, True]
+        snap = created_health[0].snapshot()
+        assert snap["components"]["Twitch"]["healthy"] is True
+        assert snap["components"]["YouTube"]["healthy"] is True
+        assert snap["components"]["loop"]["healthy"] is True
 
 
 class TestLoopBackoffAndUnhealthyExit:

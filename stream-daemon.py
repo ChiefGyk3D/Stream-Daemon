@@ -158,6 +158,16 @@ def _stop_health_server(health_server: object | None) -> None:
             logger.debug("Health server close error: %s", type(exc).__name__)
 
 
+def _log_clean_shutdown(received_signals: list[str]) -> None:
+    """Log recorded shutdown signals (if any) and clean exit message."""
+    if received_signals:
+        logger.info(
+            "Received %s, initiating graceful shutdown...",
+            ", ".join(received_signals),
+        )
+    logger.info("👋 Stream Daemon stopped cleanly")
+
+
 # ===========================================
 # MAIN APPLICATION
 # ===========================================
@@ -179,62 +189,86 @@ def main(stop_event: threading.Event | None = None):
     # Refuse to start if an enabled feature has an empty or placeholder secret.
     enforce_required_secrets()
 
-    # Initialize streaming platforms
-    streaming_platforms = [
-        TwitchPlatform(),
-        YouTubePlatform(),
-        KickPlatform()
-    ]
-    
-    enabled_streaming = []
-    for platform in streaming_platforms:
-        if platform.authenticate():
-            enabled_streaming.append(platform)
-    
-    if not enabled_streaming:
-        logger.error("✗ No streaming platforms configured!")
-        logger.error("   Enable at least one: Twitch, YouTube, or Kick")
-        sys.exit(1)
-    
-    # Initialize social platforms
-    social_platforms = [
-        MastodonPlatform(),
-        BlueskyPlatform(),
-        DiscordPlatform(),
-        MatrixPlatform()
-    ]
-    
-    enabled_social = []
-    for platform in social_platforms:
-        if platform.authenticate():
-            enabled_social.append(platform)
-    
-    if not enabled_social:
-        logger.error("✗ No social platforms configured!")
-        logger.error("   Enable at least one: Mastodon, Bluesky, Discord, or Matrix")
-        sys.exit(1)
-    
-    # Initialize AI message generator (optional)
-    ai_generator = AIMessageGenerator()
-    ai_generator.authenticate()  # Will log if enabled/disabled
-
-    # Health endpoint (optional): /healthz and /status on 127.0.0.1, served by
-    # hypeman-social's observability module. A downed LLM reports degraded,
-    # not unhealthy — announcements still go out from the message files.
-    health = HealthState('stream-daemon')
-    for platform in enabled_social:
-        health.set_component(platform.name, True)
-    for platform in enabled_streaming:
-        health.set_component(platform.name, True)
-    health.set_component('loop', True)
-    health.register('llm', ai_generator.status)
-    health_port = int(os.getenv('HEALTH_PORT', '0') or 0)
-    health_server = start_health_server(health, health_port) if health_port else None
-
     stop_event = stop_event if stop_event is not None else threading.Event()
+    received_signals: list[str] = []
     previous_handlers: dict[int, object] = {}
+    health_server: object | None = None
 
     try:
+        previous_handlers = register_signal_handlers(stop_event, received_signals)
+
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
+
+        # Initialize streaming platforms
+        streaming_platforms = [
+            TwitchPlatform(),
+            YouTubePlatform(),
+            KickPlatform()
+        ]
+
+        enabled_streaming = []
+        for platform in streaming_platforms:
+            if stop_event.is_set():
+                break
+            if platform.authenticate():
+                enabled_streaming.append(platform)
+
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
+
+        if not enabled_streaming:
+            logger.error("✗ No streaming platforms configured!")
+            logger.error("   Enable at least one: Twitch, YouTube, or Kick")
+            sys.exit(1)
+
+        # Initialize social platforms
+        social_platforms = [
+            MastodonPlatform(),
+            BlueskyPlatform(),
+            DiscordPlatform(),
+            MatrixPlatform()
+        ]
+
+        enabled_social = []
+        for platform in social_platforms:
+            if stop_event.is_set():
+                break
+            if platform.authenticate():
+                enabled_social.append(platform)
+
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
+
+        if not enabled_social:
+            logger.error("✗ No social platforms configured!")
+            logger.error("   Enable at least one: Mastodon, Bluesky, Discord, or Matrix")
+            sys.exit(1)
+
+        # Initialize AI message generator (optional)
+        ai_generator = AIMessageGenerator()
+        ai_generator.authenticate()  # Will log if enabled/disabled
+
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
+
+        # Health endpoint (optional): /healthz and /status on 127.0.0.1, served by
+        # hypeman-social's observability module. A downed LLM reports degraded,
+        # not unhealthy - announcements still go out from the message files.
+        health = HealthState('stream-daemon')
+        for platform in enabled_social:
+            health.set_component(platform.name, True)
+        for platform in enabled_streaming:
+            health.set_component(platform.name, True)
+        health.set_component('loop', True)
+        health.register('llm', ai_generator.status)
+        health_port = int(os.getenv('HEALTH_PORT', '0') or 0)
+        health_server = start_health_server(health, health_port) if health_port else None
+
         # Load messages from consolidated files with platform sections
         messages_file = get_config('Messages', 'messages_file', default='messages.txt')
         end_messages_file = get_config('Messages', 'end_messages_file', default='end_messages.txt')
@@ -354,9 +388,11 @@ def main(stop_event: threading.Event | None = None):
         platforms_that_went_live = set()
         last_live_post_ids = {}  # For combined/thread modes: social_platform -> last_post_id
         consecutive_loop_errors = 0
-        received_signals: list[str] = []
+        stream_consecutive_errors: dict[str, int] = dict.fromkeys(stream_statuses, 0)
 
-        previous_handlers = register_signal_handlers(stop_event, received_signals)
+        if stop_event.is_set():
+            _log_clean_shutdown(received_signals)
+            sys.exit(0)
 
         logger.info("="*60)
         logger.info(f"📺 Monitoring: {', '.join([f'{s.platform_name}/{s.username}' for s in stream_statuses.values()])}")
@@ -410,8 +446,21 @@ def main(stop_event: threading.Event | None = None):
                                         logger.info(f"  ✓ Updated Discord embed for {status.platform_name}/{status.username} (viewers: {status.stream_data.get('viewer_count', 'N/A')})")
                             else:
                                 logger.debug(f"  {status.platform_name}/{status.username}: Still offline ({status.consecutive_offline_checks} checks)")
+
+                        stream_consecutive_errors[status_key] = 0
+                        platform_still_unhealthy = any(
+                            err_count >= max_consecutive_errors
+                            for key, err_count in stream_consecutive_errors.items()
+                            if stream_statuses[key].platform_name == platform.name
+                        )
+                        if not platform_still_unhealthy:
+                            health.set_component(platform.name, True)
                     except Exception as exc:  # noqa: BLE001  # isolate per-platform check failures
                         failed_streams += 1
+                        stream_consecutive_errors[status_key] = (
+                            stream_consecutive_errors.get(status_key, 0) + 1
+                        )
+                        err_count = stream_consecutive_errors[status_key]
                         logger.error(
                             "✗ Error checking %s/%s: %s",
                             status.platform_name,
@@ -425,6 +474,12 @@ def main(stop_event: threading.Event | None = None):
                                 'error': type(exc).__name__,
                             },
                         )
+                        if err_count >= max_consecutive_errors:
+                            health.set_component(
+                                platform.name,
+                                False,
+                                detail=f"{err_count} consecutive check errors",
+                            )
 
                 if (
                     not stop_event.is_set()
@@ -741,12 +796,7 @@ def main(stop_event: threading.Event | None = None):
                 logger.info("Retrying in %d second(s)...", backoff_seconds)
                 stop_event.wait(timeout=backoff_seconds)
 
-        if received_signals:
-            logger.info(
-                "Received %s, initiating graceful shutdown...",
-                ", ".join(received_signals),
-            )
-        logger.info("👋 Stream Daemon stopped cleanly")
+        _log_clean_shutdown(received_signals)
         sys.exit(0)
     finally:
         _stop_health_server(health_server)
