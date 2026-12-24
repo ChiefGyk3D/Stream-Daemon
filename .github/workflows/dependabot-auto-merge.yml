@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   auto-merge:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/dependabot-auto-merge.yml@9199d2f35321dafa6f0b38fd8698372892e2681f # v1.45.0
     permissions:
       contents: write  # enable auto-merge on the pull request
       pull-requests: write  # read its Dependabot metadata

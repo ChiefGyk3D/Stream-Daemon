@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   verify:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/verify-published.yml@b277b4832b81bd8c89caeb060c529d5f9bcf8ef0 # v1.44.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/verify-published.yml@9199d2f35321dafa6f0b38fd8698372892e2681f # v1.45.0
     permissions:
       contents: read  # gh attestation verify reads with the workflow's own token
       packages: read  # pull the public image from GHCR
